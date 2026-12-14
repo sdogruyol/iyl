@@ -135,25 +135,61 @@ def number_at(json : Any, section : String, key : String) : Float64 | Nil
   i.is_a?(Int64) ? i.to_f : nil
 end
 
-# This run beside the report in *text*: the latencies the gates read, the
-# throughput and the failures.
-def compare(text : String, plan : Plan, outcome : Outcome) : Array(Delta)
-  deltas = [] of Delta
-  json = JSON.parse?(text)
-  return deltas if json.nil?
-  t = outcome.tally
-  correct = plan.latency_correction && plan.rate > 0.0
-  section = correct ? "corrected_latency_ms" : "latency_ms"
-  h = correct ? t.corrected : t.latency
-  [{"avg", h.avg}, {"p50", h.percentile(50.0)}, {"p90", h.percentile(90.0)}, {"p99", h.percentile(99.0)}].each do |pair|
-    before = number_at(json, section, pair[0])
-    deltas << Delta.new((correct ? "corrected_" : "") + pair[0], before, pair[1], false) if before.is_a?(Float64)
+# The numbers two runs are compared by, each under its name.
+alias Measures = Array(Tuple(String, Float64))
+
+# What a report in JSON says of the run: the latencies the gates read (the
+# corrected ones when *corrected*), the throughput and the failures. A number
+# the report lacks is left out.
+pub def report_measures(json : Any, corrected : Bool) : Measures
+  found = Measures.new
+  section = corrected ? "corrected_latency_ms" : "latency_ms"
+  prefix = corrected ? "corrected_" : ""
+  ["avg", "p50", "p90", "p99"].each do |key|
+    value = number_at(json, section, key)
+    found << {prefix + key, value} if value.is_a?(Float64)
   end
   rps = number_at(json, "summary", "requests_per_second")
-  deltas << Delta.new("requests_per_second", rps, requests_per_second(outcome), true) if rps.is_a?(Float64)
+  found << {"requests_per_second", rps} if rps.is_a?(Float64)
   fail = number_at(json, "summary", "failure_rate_percent")
-  deltas << Delta.new("failure_rate_percent", fail, failure_percent(t), false) if fail.is_a?(Float64)
+  found << {"failure_rate_percent", fail} if fail.is_a?(Float64)
+  found
+end
+
+def run_measures(plan : Plan, outcome : Outcome) : Measures
+  t = outcome.tally
+  correct = plan.latency_correction && plan.rate > 0.0
+  h = correct ? t.corrected : t.latency
+  prefix = correct ? "corrected_" : ""
+  [{prefix + "avg", h.avg}, {prefix + "p50", h.percentile(50.0)}, {prefix + "p90", h.percentile(90.0)},
+   {prefix + "p99", h.percentile(99.0)}, {"requests_per_second", requests_per_second(outcome)},
+   {"failure_rate_percent", failure_percent(t)}]
+end
+
+# *after* beside *before*, for every number both have.
+pub def deltas_between(before : Measures, after : Measures) : Array(Delta)
+  deltas = [] of Delta
+  after.each do |pair|
+    old = before.find { |b| b[0] == pair[0] }
+    next if old.nil?
+    deltas << Delta.new(pair[0], old[1], pair[1], pair[0] == "requests_per_second")
+  end
   deltas
+end
+
+# The gates a comparison holds the runs to: p50, p99 and throughput may not
+# be worse than before by more than *allowed* percent.
+pub def regression_gates(deltas : Array(Delta), allowed : Float64) : Array(GateResult)
+  gates = [] of GateResult
+  deltas.each do |d|
+    next unless d.metric.ends_with?("p50") || d.metric.ends_with?("p99") || d.metric == "requests_per_second"
+    if d.higher_better
+      gates << GateResult.new("baseline", "baseline", d.metric, ">=", d.before * (1.0 - allowed / 100.0), d.after)
+    else
+      gates << GateResult.new("baseline", "baseline", d.metric, "<=", d.before * (1.0 + allowed / 100.0), d.after)
+    end
+  end
+  gates
 end
 
 # Every gate the plan asked for, evaluated against the outcome, and the exit
@@ -181,15 +217,11 @@ pub def judge(plan : Plan, outcome : Outcome) : Verdict
   deltas = [] of Delta
   text = plan.baseline_text
   if text.is_a?(String)
-    deltas = compare(text, plan, outcome)
-    allowed = plan.max_regression
-    deltas.each do |d|
-      next unless d.metric.ends_with?("p50") || d.metric.ends_with?("p99") || d.metric == "requests_per_second"
-      if d.higher_better
-        results << GateResult.new("baseline", "baseline", d.metric, ">=", d.before * (1.0 - allowed / 100.0), d.after)
-      else
-        results << GateResult.new("baseline", "baseline", d.metric, "<=", d.before * (1.0 + allowed / 100.0), d.after)
-      end
+    json = JSON.parse?(text)
+    unless json.nil?
+      correct = plan.latency_correction && plan.rate > 0.0
+      deltas = deltas_between(report_measures(json, correct), run_measures(plan, outcome))
+      regression_gates(deltas, plan.max_regression).each { |g| results << g }
     end
   end
   breached = results.any? { |r| !r.passed }

@@ -1,0 +1,232 @@
+module iyl/compare
+
+# `iyl compare BEFORE.json AFTER.json`: two reports of earlier runs held
+# against each other, and an exit code a pipeline can act on, without a run.
+
+import std/json::{JSON, Any, Builder}
+import std/format::{sprintf}
+import std/text
+import iyl/plan::{version}
+import iyl/fault::{ConfigError}
+import iyl/verdict::{Delta, GateResult, report_measures, deltas_between, regression_gates}
+import iyl/report::{Paint, ms_text, gate_object, gate_line, schema_version}
+
+pub def usage : String
+  <<-TEXT
+  iyl compare #{version}: two JSON reports held against each other.
+
+  Usage: iyl compare [options] BEFORE.json AFTER.json
+
+    --max-regression PCT        allowed slowdown of p50, p99 and throughput (default 10)
+    -o, --output-format FMT     text, json or markdown (default text)
+        --json                  same as --output-format json
+        --no-color              plain text (also when NO_COLOR is set)
+    -h, --help                  this text
+
+  Reports are the JSON written by --json or --save. Latencies are compared as the
+  gates read them: corrected, when both runs were paced with --rate, else service.
+
+  Exit codes: 0 within the allowance, 1 regressed, 2 bad usage or a file that is
+  not a report.
+  TEXT
+end
+
+def read_report(path : String, which : String) : Any | ConfigError
+  return ConfigError.new("#{which} #{path} does not exist") unless File.exists?(path)
+  json = JSON.parse?(File.read(path))
+  if json.nil? || json["latency_ms"]?.nil?
+    return ConfigError.new("#{which} #{path} is not a JSON report (one written by iyl --json or --save)")
+  end
+  json
+end
+
+# Whether a report's gates read corrected latency: it was paced, and the
+# correction was on.
+def corrected?(json : Any) : Bool
+  config = json["config"]?
+  return false if config.nil?
+  rate = config["rate"]?
+  correction = config["latency_correction"]?
+  return false if rate.nil? || rate.raw.nil? || correction.nil?
+  paced = json["corrected_latency_ms"]?
+  correction.as_bool? == true && !paced.nil? && !paced.raw.nil?
+end
+
+def title_of(json : Any) : String
+  title = json["title"]?
+  title.nil? ? "" : (title.as_s? || "")
+end
+
+def shown(metric : String, value : Float64) : String
+  latency = !metric.includes?("per_second") && !metric.includes?("percent")
+  latency ? ms_text(value) : sprintf("%.2f", value)
+end
+
+def delta_object(json : Builder, d : Delta) : Nil
+  json.object do
+    json.field("metric", d.metric)
+    json.field("before", d.before)
+    json.field("after", d.after)
+    json.field("change_percent", d.change_percent)
+    json.field("higher_better", d.higher_better)
+  end
+end
+
+def to_json_report(before_path : String, after_path : String, before : Any, after : Any, basis : String, allowed : Float64, deltas : Array(Delta), gates : Array(GateResult), code : Int32) : String
+  JSON.build(2) do |json|
+    json.object do
+      json.field("schema_version", schema_version)
+      json.field("tool") do
+        json.object do
+          json.field("name", "iyl")
+          json.field("version", version)
+        end
+      end
+      json.field("before") do
+        json.object do
+          json.field("path", before_path)
+          json.field("title", title_of(before))
+        end
+      end
+      json.field("after") do
+        json.object do
+          json.field("path", after_path)
+          json.field("title", title_of(after))
+        end
+      end
+      json.field("latency_basis", basis)
+      json.field("max_regression_percent", allowed)
+      json.field("deltas") do
+        json.array { deltas.each { |d| delta_object(json, d) } }
+      end
+      json.field("gates") do
+        json.array { gates.each { |g| gate_object(json, g) } }
+      end
+      json.field("verdict") do
+        json.object do
+          json.field("exit_code", code)
+          json.field("reason", code == 0 ? "passed" : "regressed")
+        end
+      end
+    end
+  end
+end
+
+def to_text_report(before_path : String, after_path : String, before : Any, after : Any, basis : String, allowed : Float64, deltas : Array(Delta), gates : Array(GateResult), code : Int32, p : Paint) : String
+  String.build do |io|
+    io << "\n" << p.bold("iyl compare") << "  " << p.cyan(before_path) << " → " << p.cyan(after_path) << "\n"
+    titles = title_of(before) == title_of(after) ? title_of(before) : "#{title_of(before)} → #{title_of(after)}"
+    io << "  " << p.dim("#{titles} · #{basis} latency · up to #{sprintf("%g", allowed)}% worse allowed") << "\n\n"
+    io << "  " << "metric".ljust(24) << "before".rjust(11) << "after".rjust(11) << "change".rjust(10) << "\n"
+    deltas.each do |d|
+      change = d.change_percent
+      worse = d.higher_better ? change < 0.0 : change > 0.0
+      text = sprintf("%+.1f%%", change)
+      text = worse ? p.red(text) : p.green(text) if change.abs >= 0.05
+      io << "  " << d.metric.ljust(24) << shown(d.metric, d.before).rjust(11) << shown(d.metric, d.after).rjust(11)
+      io << " " * (10 - sprintf("%+.1f%%", change).bytesize) << text << "\n"
+    end
+    io << "\n"
+    unless gates.empty?
+      io << p.bold("Gates") << "\n"
+      gates.each { |g| io << gate_line(g, p) << "\n" }
+      io << "\n"
+    end
+    io << (code == 0 ? p.green(p.bold("PASS")) : p.red(p.bold("FAIL"))) << "  " << p.dim("#{code == 0 ? "passed" : "regressed"}, exit #{code}") << "\n"
+  end
+end
+
+def to_markdown_report(before_path : String, after_path : String, basis : String, allowed : Float64, deltas : Array(Delta), gates : Array(GateResult), code : Int32) : String
+  String.build do |io|
+    io << "### " << (code == 0 ? "✅" : "❌") << " iyl compare: `" << before_path << "` → `" << after_path << "`\n\n"
+    io << basis << " latency; up to " << sprintf("%g", allowed) << "% worse allowed\n\n"
+    io << "| Metric | Before | After | Change |\n|---|---:|---:|---:|\n"
+    deltas.each do |d|
+      io << "| " << d.metric << " | " << shown(d.metric, d.before) << " | " << shown(d.metric, d.after) << " | " << sprintf("%+.1f%%", d.change_percent) << " |\n"
+    end
+    io << "\n"
+    unless gates.empty?
+      io << "| Gate | Metric | Actual | Limit | |\n|---|---|---:|---:|:-:|\n"
+      gates.each do |g|
+        io << "| " << g.name << " | " << g.metric << " | " << sprintf("%.3f", g.actual) << " | " << g.comparator << " " << sprintf("%.3f", g.limit) << " | " << (g.passed ? "✅" : "❌") << " |\n"
+      end
+      io << "\n"
+    end
+    io << "**" << (code == 0 ? "passed" : "regressed") << "**, exit " << code << "\n"
+  end
+end
+
+# Runs the subcommand on the arguments after `compare`; prints, and answers
+# the exit code.
+pub def run_compare(args : Array(String), stdout_tty : Bool, no_color : Bool) : Int32
+  paths = [] of String
+  allowed = 10.0
+  format = "text"
+  color = stdout_tty && !no_color
+  i = 0
+  while i < args.size
+    arg = args[i]
+    i += 1
+    case arg
+    when "-h", "--help"
+      puts usage
+      return 0
+    when "--json"     then format = "json"
+    when "--no-color" then color = false
+    when "--max-regression", "-o", "--output-format"
+      if i >= args.size
+        STDERR.puts "iyl: #{arg} needs a value"
+        return 2
+      end
+      v = args[i]
+      i += 1
+      if arg == "--max-regression"
+        n = v.strip.chomp("%").to_f?
+        unless n.is_a?(Float64) && n >= 0.0
+          STDERR.puts "iyl: #{arg} needs a percentage of 0 or more, got '#{v}'"
+          return 2
+        end
+        allowed = n
+      else
+        format = v.strip.downcase
+        format = "markdown" if format == "md"
+        unless ["text", "json", "markdown"].includes?(format)
+          STDERR.puts "iyl: #{arg} '#{v}' is not one of text, json, markdown"
+          return 2
+        end
+      end
+    else
+      if arg.starts_with?("-") && arg != "-"
+        STDERR.puts "iyl: unknown option #{arg} for compare. See iyl compare --help."
+        return 2
+      end
+      paths << arg
+    end
+  end
+  if paths.size != 2
+    STDERR.puts "iyl: compare takes two reports, BEFORE.json and AFTER.json. See iyl compare --help."
+    return 2
+  end
+  before = read_report(paths[0], "BEFORE")
+  if before.is_a?(ConfigError)
+    STDERR.puts "iyl: #{before.message}"
+    return 2
+  end
+  after = read_report(paths[1], "AFTER")
+  if after.is_a?(ConfigError)
+    STDERR.puts "iyl: #{after.message}"
+    return 2
+  end
+  paced = corrected?(before) && corrected?(after)
+  deltas = deltas_between(report_measures(before, paced), report_measures(after, paced))
+  gates = regression_gates(deltas, allowed)
+  code = gates.all?(&.passed) ? 0 : 1
+  basis = paced ? "corrected" : "service"
+  case format
+  when "json"     then puts to_json_report(paths[0], paths[1], before, after, basis, allowed, deltas, gates, code)
+  when "markdown" then print to_markdown_report(paths[0], paths[1], basis, allowed, deltas, gates, code)
+  else                 print to_text_report(paths[0], paths[1], before, after, basis, allowed, deltas, gates, code, Paint.new(color))
+  end
+  STDOUT.flush
+  code
+end

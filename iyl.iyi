@@ -6,8 +6,14 @@ import iyl/fault::{ConfigError}
 import iyl/plan::{version}
 import iyl/engine::{run}
 import iyl/fdlimit::{reserve}
+import iyl/compare::{run_compare}
 import iyl/verdict::{judge}
 import iyl/report::{to_text, to_json, to_csv, to_markdown}
+
+# `iyl compare` holds two earlier reports against each other; a host that is
+# called `compare` is written `http://compare`.
+args = Program.args
+exit run_compare(args[1, args.size - 1], Term.tty?(STDOUT), !Program.env("NO_COLOR").nil?) if args.size > 0 && args[0] == "compare"
 
 parsed = parse_args(Program.args, Term.tty?(STDOUT), Term.tty?(STDERR), !Program.env("NO_COLOR").nil?) { STDIN.read_all }
 

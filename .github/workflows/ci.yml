@@ -57,3 +57,12 @@ jobs:
           status=0
           bin/iyl http://127.0.0.1:3000/json -n 50 -c 4 --no-progress --assert-json '.n > 5' || status=$?
           test "$status" = 1
+
+      - name: Compare
+        shell: bash
+        run: |
+          grep -q '"timeline"' result.json
+          bin/iyl compare result.json result.json --no-color >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          bin/iyl compare result.json missing.json || status=$?
+          test "$status" = 2

@@ -201,6 +201,23 @@ A `--url-threshold` whose pattern matches none of the URLs under load is a
 usage error, so a renamed endpoint fails the build instead of quietly losing
 its gate.
 
+### Comparing two runs
+
+`--baseline` holds a run to an earlier report as it ends. To hold two reports
+that already exist against each other, with no run, as a step of its own:
+
+```sh
+iyl compare perf/baseline.json result.json --max-regression 5
+```
+
+It lists every number both reports have, before, after and the change, and
+exits 1 when p50, p99 or throughput is worse by more than `--max-regression`
+percent (default 10), 2 when a file is missing or is not a report, 0 otherwise.
+Latencies are read as the gates read them: corrected when both runs were paced
+with `--rate`, service time otherwise. `-o json` and `-o markdown` write the
+same comparison for a machine or a job summary. A host called `compare` is
+written `http://compare`.
+
 ### Assertions
 
 A `200` that carries the wrong answer is a failure, and a load test that
@@ -377,6 +394,8 @@ TLS under a test CA (`test/fixtures`), and a proxy that tunnels.
 | `iyl/tally` | what a worker records |
 | `iyl/histogram` | log-bucketed latency histograms |
 | `iyl/check` | assertions on a body, read and judged |
+| `iyl/timeline` | the run a slice at a time |
+| `iyl/compare` | `iyl compare`: two reports against each other |
 | `iyl/verdict` | gates, the baseline comparison, the exit code |
 | `iyl/report` | text, JSON, CSV and Markdown |
 | `iyl/duration` | `1h30m` and friends |
