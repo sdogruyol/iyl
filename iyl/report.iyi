@@ -129,7 +129,7 @@ def timeline_object(json : Builder, plan : Plan, outcome : Outcome) : Nil
   end
 end
 
-def gate_object(json : Builder, g : GateResult) : Nil
+pub def gate_object(json : Builder, g : GateResult) : Nil
   json.object do
     json.field("name", g.name)
     json.field("scope", g.scope)
@@ -401,7 +401,7 @@ end
 # ── text and markdown ──────────────────────────────────────────────────────
 
 # ANSI color, when the plan says the terminal takes it.
-class Paint
+pub class Paint
   def initialize(@on : Bool)
   end
 
@@ -515,7 +515,7 @@ def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
   end
 end
 
-def gate_line(g : GateResult, p : Paint) : String
+pub def gate_line(g : GateResult, p : Paint) : String
   mark = g.passed ? p.green("✔") : p.red("✘")
   latency = g.metric.includes?("p") && !g.metric.includes?("per_second") && !g.metric.includes?("percent") || g.metric.ends_with?("avg") || g.metric.ends_with?("max")
   shown_actual = latency ? ms_text(g.actual) : sprintf("%.2f", g.actual)

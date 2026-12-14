@@ -1,0 +1,75 @@
+module test/compare_test
+
+import iyl/compare::{run_compare}
+import iyl/verdict::{deltas_between, regression_gates}
+
+# A report as far as `compare` reads one: the latencies, the throughput, and
+# whether the run was paced (then with a corrected p99 of its own).
+def report(p50 : Float64, p99 : Float64, rps : Float64, corrected_p99 : Float64 | Nil = nil) : String
+  latency = %({"avg":#{p50},"p50":#{p50},"p90":#{p99},"p99":#{p99}})
+  corrected = corrected_p99.is_a?(Float64) ? %({"avg":#{p50},"p50":#{p50},"p90":#{corrected_p99},"p99":#{corrected_p99}}) : "null"
+  rate = corrected_p99.is_a?(Float64) ? "100" : "null"
+  %({"schema_version":1,"title":"http://t/","config":{"rate":#{rate},"latency_correction":true},"summary":{"requests_per_second":#{rps},"failure_rate_percent":0.0},"latency_ms":#{latency},"corrected_latency_ms":#{corrected}})
+end
+
+def compare(before : String, after : String, extra : Array(String) = [] of String) : Int32
+  File.write("compare_before.json", before)
+  File.write("compare_after.json", after)
+  defer File.delete("compare_before.json")
+  defer File.delete("compare_after.json")
+  run_compare(["compare_before.json", "compare_after.json", "--no-color"] + extra, false, true)
+end
+
+test "the same report against itself passes" do
+  same = report(1.0, 5.0, 1000.0)
+  assert_eq 0, compare(same, same)
+end
+
+test "a p99 past the allowance fails, and passes when the allowance is raised" do
+  assert_eq 1, compare(report(1.0, 5.0, 1000.0), report(1.0, 5.6, 1000.0))
+  assert_eq 0, compare(report(1.0, 5.0, 1000.0), report(1.0, 5.4, 1000.0))
+  assert_eq 0, compare(report(1.0, 5.0, 1000.0), report(1.0, 5.6, 1000.0), ["--max-regression", "20"])
+end
+
+test "less throughput than allowed fails; more of it never does" do
+  assert_eq 1, compare(report(1.0, 5.0, 1000.0), report(1.0, 5.0, 800.0))
+  assert_eq 0, compare(report(1.0, 5.0, 1000.0), report(0.5, 2.0, 5000.0))
+end
+
+test "latency is read corrected only when both runs were paced" do
+  paced_before = report(1.0, 5.0, 100.0, 5.0)
+  paced_after = report(1.0, 5.0, 100.0, 50.0)
+  # Same service p99, ten times the corrected one: a regression only if read.
+  assert_eq 1, compare(paced_before, paced_after)
+  assert_eq 0, compare(report(1.0, 5.0, 100.0), paced_after)
+  assert_eq 0, compare(paced_before, report(1.0, 5.0, 100.0))
+  # With one run unpaced they are held to service time, which regressed.
+  assert_eq 1, compare(paced_before, report(1.0, 50.0, 100.0))
+end
+
+test "a file that is missing or no report, or the wrong arguments, is a usage error" do
+  assert_eq 2, run_compare(["nope_a.json", "nope_b.json"], false, true)
+  File.write("compare_junk.json", "{}")
+  assert_eq 2, run_compare(["compare_junk.json", "compare_junk.json"], false, true)
+  File.delete("compare_junk.json")
+  assert_eq 2, run_compare(["only_one.json"], false, true)
+  assert_eq 2, run_compare(["a.json", "b.json", "--bogus"], false, true)
+  assert_eq 2, run_compare(["a.json", "b.json", "-o", "xml"], false, true)
+  assert_eq 2, run_compare(["a.json", "b.json", "--max-regression", "-3"], false, true)
+end
+
+test "only the numbers both reports have are compared" do
+  assert_eq 0, deltas_between([{"p99", 1.0}], [{"p50", 1.0}]).size
+  deltas = deltas_between([{"p50", 1.0}, {"p99", 2.0}], [{"p99", 3.0}, {"requests_per_second", 9.0}])
+  assert_eq ["p99"], deltas.map(&.metric)
+  assert_eq 50.0, deltas[0].change_percent
+end
+
+test "a regression gate reads p50, p99 and throughput, in the direction that is worse" do
+  deltas = deltas_between([{"p50", 10.0}, {"p90", 10.0}, {"requests_per_second", 100.0}], [{"p50", 12.0}, {"p90", 99.0}, {"requests_per_second", 85.0}])
+  gates = regression_gates(deltas, 10.0)
+  assert_eq ["p50", "requests_per_second"], gates.map(&.metric)
+  assert gates.none?(&.passed)
+  assert_eq ">=", gates[1].comparator
+  assert_in_delta 90.0, gates[1].limit, 0.001
+end

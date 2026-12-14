@@ -447,6 +447,7 @@ pub def usage : String
   iyl #{version}: HTTP load testing that tells the truth, built for CI.
 
   Usage: iyl [options] <url>...
+         iyl compare [options] BEFORE.json AFTER.json   (iyl compare --help)
 
   Load:
     -n, --requests N            send N requests in all
