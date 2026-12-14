@@ -515,13 +515,27 @@ def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
   end
 end
 
-pub def gate_line(g : GateResult, p : Paint) : String
-  mark = g.passed ? p.green("✔") : p.red("✘")
-  latency = g.metric.includes?("p") && !g.metric.includes?("per_second") && !g.metric.includes?("percent") || g.metric.ends_with?("avg") || g.metric.ends_with?("max")
+LATENCY_METRICS = ["avg", "max", "p50", "p75", "p90", "p95", "p99", "p999"]
+
+# Whether a gate's metric is a latency, whose numbers are milliseconds shown
+# with a unit, rather than a count or a rate: `p99`, `corrected_p99`, `avg`.
+pub def latency_metric?(metric : String) : Bool
+  name = metric.starts_with?("corrected_") ? metric[10, metric.bytesize - 10] : metric
+  LATENCY_METRICS.includes?(name)
+end
+
+# What a gate compared, in words a person reads: `corrected_p99 3.46s <= 300ms`.
+pub def gate_text(g : GateResult) : String
+  latency = latency_metric?(g.metric)
   shown_actual = latency ? ms_text(g.actual) : sprintf("%.2f", g.actual)
   shown_limit = latency ? ms_text(g.limit) : sprintf("%.2f", g.limit)
+  "#{g.metric} #{shown_actual} #{g.comparator} #{shown_limit}"
+end
+
+pub def gate_line(g : GateResult, p : Paint) : String
+  mark = g.passed ? p.green("✔") : p.red("✘")
   scope = g.scope == "global" ? "" : p.dim(" [#{g.scope}]")
-  "  #{mark} #{g.name.ljust(24)} #{g.metric} #{shown_actual} #{g.comparator} #{shown_limit}#{scope}"
+  "  #{mark} #{g.name.ljust(24)} #{gate_text(g)}#{scope}"
 end
 
 pub def to_text(plan : Plan, outcome : Outcome, verdict : Verdict) : String
