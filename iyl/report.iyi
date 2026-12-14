@@ -181,6 +181,8 @@ pub def to_json(plan : Plan, outcome : Outcome, verdict : Verdict) : String
           seconds_or_nil(json, "timeout_seconds", plan.timeout_ms.to_i64 * 1_000_000_i64)
           seconds_or_nil(json, "request_timeout_seconds", plan.request_timeout_ns)
           json.field("success_statuses", plan.success_text)
+          cfg = plan.config_path
+          cfg.is_a?(String) ? json.field("config_file", cfg) : json.field("config_file", nil)
         end
       end
       json.field("summary") do

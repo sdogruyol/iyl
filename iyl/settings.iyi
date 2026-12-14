@@ -1,0 +1,16 @@
+module iyl/settings
+
+# What an `iyl.toml` contributes to a run, read before the command line is:
+# the flags its keys stand for, written out as the command line would write
+# them, and the URLs it names. The command line is read after these, so it
+# overrides every scalar; its own URLs replace the file's.
+pub class Settings
+  # The file it came from, for the report.
+  getter path : String
+  getter args : Array(String)
+  # `METHOD URL` or `URL`, as a line of `--urls-file` reads.
+  getter urls : Array(String)
+
+  def initialize(@path : String, @args : Array(String), @urls : Array(String))
+  end
+end

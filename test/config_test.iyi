@@ -1,0 +1,256 @@
+module test/config_test
+
+import iyl/cli::{parse_args}
+import iyl/config::{choose, load, parse_config, expand, Choice}
+import iyl/plan::{Plan}
+import iyl/settings::{Settings}
+import iyl/fault::{ConfigError}
+
+def env(name : String) : String | Nil
+  case name
+  when "TOKEN" then "s3cret"
+  when "HOST"  then "127.0.0.1:9"
+  else              nil
+  end
+end
+
+def settings(text : String, profile : String | Nil = nil) : Settings
+  got = parse_config(text, "t.toml", profile) { |name| env(name) }
+  raise "not settings: #{got.inspect}" unless got.is_a?(Settings)
+  got
+end
+
+def refusal(text : String, profile : String | Nil = nil) : String
+  got = parse_config(text, "t.toml", profile) { |name| env(name) }
+  raise "not refused: #{text}" unless got.is_a?(ConfigError)
+  got.message
+end
+
+# The plan a file and a command line come to together.
+def plan(text : String, args : Array(String) = [] of String, profile : String | Nil = nil) : Plan
+  got = parse_args(args, false, false, false, settings(text, profile)) { "piped" }
+  raise "not a plan: #{got.inspect}" unless got.is_a?(Plan)
+  got
+end
+
+def plan_refusal(text : String, args : Array(String) = [] of String) : String
+  got = parse_args(args, false, false, false, settings(text)) { "piped" }
+  raise "not refused" unless got.is_a?(ConfigError)
+  got.message
+end
+
+test "a key is a long flag without its dashes, read by the flag's own code" do
+  p = plan(%(url = "http://h.test/x"
+duration = "30s"
+connections = 64
+rate = 500
+warmup = 2
+max-p99 = "250ms"
+min-rps = 2000
+success-status = "200-299,304"
+method = "post"
+body = "{}"
+content-type = "application/json"
+latency-correction = false))
+  assert_eq 30_000_000_000_i64, p.duration_ns
+  assert_eq 64, p.connections
+  assert_eq 500.0, p.rate
+  assert_eq 2_000_000_000_i64, p.warmup_ns
+  assert_eq ["max-p99", "min-rps"], p.gates.map(&.name)
+  assert_eq 250.0, p.gates[0].limit
+  assert_eq "POST", p.method
+  assert_eq "{}", p.body
+  assert !p.latency_correction
+  assert p.success?(304)
+  assert_eq "t.toml", p.config_path
+  assert_eq "http://h.test/x", p.targets[0].target.url
+end
+
+test "the command line wins: a scalar is overridden, a gate replaced, URLs replaced" do
+  text = %(url = "http://file.test/"
+connections = 4
+max-p99 = "1s"
+timeout = "3s")
+  p = plan(text, ["http://cli.test/", "-c", "9", "--max-p99", "50ms"])
+  assert_eq 9, p.connections
+  assert_eq 3000, p.timeout_ms
+  assert_eq 1, p.targets.size
+  assert_eq "http://cli.test/", p.targets[0].target.url
+  assert_eq 1, p.gates.size
+  assert_eq 50.0, p.gates[0].limit
+  kept = plan(text)
+  assert_eq "http://file.test/", kept.targets[0].target.url
+  assert_eq 1000.0, kept.gates[0].limit
+end
+
+test "repeated keys add to the command line's, never replace them" do
+  text = %(url = "http://h.test/"
+header = ["X-A: 1"]
+cookie = "a=1"
+assert-json = [".a == 1"]
+url-threshold = ["/ max-p99 1s"]
+[headers]
+X-B = "2")
+  p = plan(text, ["-H", "X-C: 3", "--assert-json", ".b == 2", "--cookie", "b=2", "--url-threshold", "/ max-avg 1s"])
+  names = p.headers.map { |h| h[0] }
+  assert names.includes?("X-A") && names.includes?("X-B") && names.includes?("X-C")
+  assert_eq "a=1; b=2", p.headers.find { |h| h[0] == "Cookie" }.as(Tuple(String, String))[1]
+  assert_eq 2, p.checks.list.size
+  assert_eq 2, p.gates.size
+end
+
+test "booleans stand for their flag, or for its opposite" do
+  p = plan(%(url = "http://h.test/"
+follow-redirects = true
+random-path = false
+progress = false
+keepalive = false
+fail-on-error = true
+annotations = true))
+  assert p.follow_redirects
+  assert !p.random_path
+  assert !p.progress
+  assert !p.keepalive
+  assert p.fail_on_error
+  assert_eq true, p.annotations
+  quiet = plan(%(url = "http://h.test/"
+color = false
+annotations = false))
+  assert !quiet.color
+  assert_eq false, quiet.annotations
+end
+
+test "urls may carry a method, and a file's urls become the targets in order" do
+  p = plan(%(urls = ["http://h.test/a", "post http://h.test/b"]))
+  assert_eq ["GET", "POST"], p.targets.map(&.method)
+  assert_eq ["http://h.test/a", "http://h.test/b"], p.targets.map { |t| t.target.url }
+  assert plan_refusal(%(urls = ["a b c"])).includes?("cannot read the URL 'a b c'")
+end
+
+test "a profile's scalars override the top level's, its repeated keys add, its URLs replace" do
+  text = %(url = "http://base.test/"
+connections = 4
+max-p99 = "1s"
+assert-json = [".a == 1"]
+[profile.soak]
+connections = 50
+duration = "1h"
+max-p99 = "400ms"
+assert-json = [".b == 2"]
+[profile.other]
+urls = ["http://other.test/"])
+  base = plan(text)
+  assert_eq 4, base.connections
+  soak = plan(text, [] of String, "soak")
+  assert_eq 50, soak.connections
+  assert_eq 3_600_000_000_000_i64, soak.duration_ns
+  assert_eq [400.0], soak.gates.map(&.limit)
+  assert_eq 2, soak.checks.list.size
+  assert_eq "http://base.test/", soak.targets[0].target.url
+  other = plan(text, [] of String, "other")
+  assert_eq "http://other.test/", other.targets[0].target.url
+  assert_eq 4, other.connections
+end
+
+test "${NAME} is the environment's, an unset one is an error, $${ is a literal" do
+  p = plan(%(url = "http://${HOST}/"
+bearer = "${TOKEN}"
+[headers]
+X-Key = "k-${TOKEN}"))
+  assert_eq "http://127.0.0.1:9/", p.targets[0].target.url
+  auth = p.headers.find { |h| h[0] == "Authorization" }.as(Tuple(String, String))
+  assert_eq "Bearer s3cret", auth[1]
+  assert_eq "k-s3cret", p.headers.find { |h| h[0] == "X-Key" }.as(Tuple(String, String))[1]
+  assert_eq "t.toml: bearer uses ${NOPE}, which is not set", refusal(%(bearer = "${NOPE}"))
+  assert refusal(%(bearer = "${TOKEN")).includes?("never closes")
+  lit = expand("a$${b}", "t.toml", "k") { |name| env(name) }
+  assert_eq "a${b}", lit
+  assert_eq "plain", expand("plain", "t.toml", "k") { |name| env(name) }
+end
+
+test "a key that is not a flag is refused with a guess, and the command line's own flags are not keys" do
+  assert_eq "t.toml: unknown key 'max-p9'. Did you mean max-p90?", refusal(%(max-p9 = "1s"))
+  assert refusal(%(urll = "x")).includes?("unknown key 'urll'")
+  assert_eq "t.toml: 'help' is for the command line; a file cannot set it", refusal("help = true")
+  assert refusal("body-stdin = true").includes?("for the command line")
+  assert refusal("config = \"x.toml\"").includes?("for the command line")
+end
+
+test "a value of the wrong kind says which key and what it is" do
+  assert_eq "t.toml: connections takes one value, not an array", refusal("connections = [1, 2]")
+  assert refusal("progress = \"no\"").includes?("progress is true or false")
+  assert refusal("connections = true").includes?("connections is a boolean, and takes a string or a number")
+  assert refusal("headers = \"x\"").includes?("[headers]")
+  assert refusal("[headers]\nX = 1").includes?("header X takes a string")
+  assert refusal("url = 3").includes?("takes a URL")
+  assert refusal("assert-json = [[1]]").includes?("assert-json is an array")
+  assert plan_refusal("url = \"http://h.test/\"\nassert-json = [1]").includes?("--assert-json '1' must be")
+  assert refusal("profile = 1").includes?("table of profiles")
+  assert refusal("[profile]\nx = 1").includes?("profile x is a table")
+  assert refusal("[profile.a]\n[profile.a.profile]").includes?("only the top level")
+end
+
+test "a TOML mistake names the file, the line and the column" do
+  message = refusal("url = \"http://h.test/\"\nconnections = \n")
+  assert message.starts_with?("t.toml: ")
+  assert message.includes?("line 2")
+end
+
+test "a profile not asked for is still checked, but its ${VARS} are not looked up" do
+  assert refusal("[profile.soak]\nconections = 5\n").includes?("[profile.soak]: unknown key 'conections'")
+  assert refusal("[profile.soak]\nduration = [1]\n", "other").includes?("[profile.soak]")
+  ok = settings("url = \"http://h.test/\"\n[profile.soak]\nbearer = \"${SOAK_ONLY}\"\n")
+  assert ok.args.empty?
+  assert refusal("[profile.soak]\nbearer = \"${SOAK_ONLY}\"\n", "soak").includes?("${SOAK_ONLY}, which is not set")
+end
+
+test "a profile that is not there lists the ones that are" do
+  text = "[profile.a]\nconnections = 2\n[profile.b]\nconnections = 3\n"
+  assert_eq "t.toml: no profile 'z': it has a, b", refusal(text, "z")
+  assert_eq "t.toml: no profile 'z': it has none", refusal("connections = 2", "z")
+end
+
+test "a value the flag refuses is refused as the flag, by the flag's own sentence" do
+  assert plan_refusal(%(url = "http://h.test/"\nconnections = 0)).includes?("--connections needs a whole number of at least 1")
+  assert plan_refusal(%(url = "http://h.test/"\nmax-p99 = "fast")).includes?("--max-p99")
+end
+
+test "the command line names its file and profile, skipping the values of other flags" do
+  c = choose(["http://h.test/", "--config", "a.toml", "--profile", "ci"]).as(Choice)
+  assert_eq "a.toml", c.path
+  assert_eq "ci", c.profile
+  assert !c.none
+  e = choose(["--config=b.toml", "--profile=x"]).as(Choice)
+  assert_eq "b.toml", e.path
+  assert_eq "x", e.profile
+  assert choose(["--no-config"]).as(Choice).none
+  h = choose(["-H", "--config", "-H", "--profile"]).as(Choice)
+  assert_nil h.path
+  assert_nil h.profile
+  assert_nil choose(["-c5", "--", "--config", "z"]).as(Choice).path
+  assert choose(["--config", "a.toml", "--no-config"]).is_a?(ConfigError)
+end
+
+test "help and version read no file at all" do
+  assert choose(["--help"]).as(Choice).informational
+  assert choose(["x", "-V"]).as(Choice).informational
+  assert !choose(["x"]).as(Choice).informational
+  broken = choose(["--help", "--config", "missing.toml"]).as(Choice)
+  assert_nil load(broken) { |name| env(name) }
+end
+
+test "a named file is read, a missing one refused, and --no-config reads none" do
+  File.write("config_test_tmp.toml", "url = \"http://h.test/\"\nconnections = 7\n")
+  defer File.delete("config_test_tmp.toml")
+  got = load(choose(["--config", "config_test_tmp.toml"]).as(Choice)) { |name| env(name) }
+  assert got.is_a?(Settings)
+  assert_eq "config_test_tmp.toml", got.as(Settings).path
+  missing = load(choose(["--config", "nope_config_test.toml"]).as(Choice)) { |name| env(name) }
+  assert missing.is_a?(ConfigError)
+  assert missing.as(ConfigError).message.includes?("does not exist")
+  assert_nil load(choose(["--no-config"]).as(Choice)) { |name| env(name) }
+  nofile = load(choose(["--no-config", "--profile", "x"]).as(Choice)) { |name| env(name) }
+  assert nofile.is_a?(ConfigError)
+  withprofile = load(choose(["--config", "config_test_tmp.toml", "--profile", "x"]).as(Choice)) { |name| env(name) }
+  assert withprofile.as(ConfigError).message.includes?("no profile 'x'")
+end
