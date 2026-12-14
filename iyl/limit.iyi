@@ -354,6 +354,7 @@ pub def usage : String
         --min-limit RATE        exit 1 if the limit found is below this
     -o, --output-format FMT     text, json, markdown or quiet (default text)
         --save PATH             also write the JSON report to PATH
+        --markdown PATH         also write the Markdown report to PATH
     -c, --connections N         enough of them to carry the rate: about rate times latency
     -d, --duration TIME         the length of a trial (default 10s)
         --warmup TIME           before each trial
@@ -448,6 +449,8 @@ pub def run_find_limit(args : Array(String), settings : Settings | Nil, stdout_t
   end
   save = base.save_path
   File.write(save, to_json_report(base, options, result) + "\n") if save.is_a?(String)
+  markdown = base.markdown_path
+  File.write(markdown, to_markdown(base, options, result)) if markdown.is_a?(String)
   case format
   when "json"     then puts to_json_report(base, options, result)
   when "markdown" then print to_markdown(base, options, result)
