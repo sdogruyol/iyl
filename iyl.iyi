@@ -7,6 +7,7 @@ import iyl/plan::{version}
 import iyl/engine::{run}
 import iyl/fdlimit::{reserve}
 import iyl/compare::{run_compare}
+import iyl/limit::{run_find_limit}
 import iyl/config::{choose, load}
 import iyl/settings::{Settings}
 import iyl/verdict::{judge}
@@ -14,9 +15,14 @@ import iyl/report::{to_text, to_json, to_csv, to_markdown}
 import iyl/ci::{to_junit, to_annotations}
 
 # `iyl compare` holds two earlier reports against each other; a host that is
-# called `compare` is written `http://compare`.
+# called `compare` or `find-limit` is written `http://compare`.
 args = Program.args
 exit run_compare(args[1, args.size - 1], Term.tty?(STDOUT), !Program.env("NO_COLOR").nil?) if args.size > 0 && args[0] == "compare"
+
+# `iyl find-limit` looks for the highest rate a service holds its gates at.
+# It reads the config file like a run does, so it is handled after it.
+limit = args.size > 0 && args[0] == "find-limit"
+args = args[1, args.size - 1] if limit
 
 choice = choose(args)
 if choice.is_a?(ConfigError)
@@ -29,6 +35,10 @@ settings = load(choice) { |name| Program.env(name) }
 if settings.is_a?(ConfigError)
   STDERR.puts "iyl: #{settings.message}"
   exit 2
+end
+
+if limit
+  exit run_find_limit(args, settings, Term.tty?(STDOUT), Term.tty?(STDERR), !Program.env("NO_COLOR").nil?) { STDIN.read_all }
 end
 
 parsed = parse_args(args, Term.tty?(STDOUT), Term.tty?(STDERR), !Program.env("NO_COLOR").nil?, settings) { STDIN.read_all }

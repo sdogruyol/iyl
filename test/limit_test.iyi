@@ -1,0 +1,220 @@
+module test/limit_test
+
+import iyl/limit::{Options, Trial, Result, Prepared, split_options, drive, prepare, trial_line, to_markdown, to_json_report, summary_text}
+import iyl/report::{Paint}
+import iyl/fault::{ConfigError}
+import std/json::{JSON}
+
+def options(args : Array(String)) : Tuple(Options, Array(String))
+  got = split_options(args)
+  raise "not options: #{got.inspect}" unless got.is_a?(Tuple(Options, Array(String)))
+  got
+end
+
+def refusal(args : Array(String)) : String
+  got = split_options(args)
+  raise "not refused" unless got.is_a?(ConfigError)
+  got.message
+end
+
+# A trial as the service that holds every rate up to *limit* would give it.
+def fake(rate : Float64, limit : Float64) : Trial
+  holds = rate <= limit
+  Trial.new(rate, holds ? rate : limit, (rate * 10.0).to_i64, 0.0, 1.0, holds ? 20.0 : 900.0, holds,
+    holds ? [] of String : ["max-p99: corrected_p99 900ms <= 250ms"], nil, holds ? 0 : 1)
+end
+
+def search(limit : Float64, args : Array(String) = [] of String) : Result
+  drive(options(args)[0]) { |rate| fake(rate, limit) }
+end
+
+test "find-limit's own flags are taken out, and the rest is the run's" do
+  opts, rest = options(["http://h.test/", "--from", "50", "--to=4000", "-d", "5s", "--precision", "2.5", "--max-trials=9", "--min-limit", "300", "--max-p99", "250ms"])
+  assert_eq 50.0, opts.from
+  assert_eq 4000.0, opts.cap
+  assert_eq 0.025, opts.precision
+  assert_eq 9, opts.max_trials
+  assert_eq 300.0, opts.min_limit
+  assert_eq ["http://h.test/", "-d", "5s", "--max-p99", "250ms"], rest
+end
+
+test "without them it starts at 100, to within 5%, in at most 12 trials" do
+  opts, rest = options(["http://h.test/"])
+  assert_eq 100.0, opts.from
+  assert_eq 0.0, opts.cap
+  assert_eq 0.05, opts.precision
+  assert_eq 12, opts.max_trials
+  assert_eq 0.0, opts.min_limit
+  assert_eq ["http://h.test/"], rest
+end
+
+test "the value of another flag is never taken for one of find-limit's" do
+  _, rest = options(["-H", "--from", "-b", "--to", "--header=--max-trials: 3", "--", "--from"])
+  assert_eq ["-H", "--from", "-b", "--to", "--header=--max-trials: 3", "--", "--from"], rest
+  opts, _ = options(["-H", "--from", "--from", "75"])
+  assert_eq 75.0, opts.from
+end
+
+test "a flag that cannot be read says what it wants" do
+  assert refusal(["--from", "0"]).includes?("--from needs a rate above 0")
+  assert refusal(["--from", "fast"]).includes?("--from needs a number")
+  assert refusal(["--to", "-5"]).includes?("--to needs a rate above 0")
+  assert refusal(["--precision", "0"]).includes?("--precision needs a percentage")
+  assert refusal(["--precision", "101"]).includes?("--precision needs a percentage")
+  assert refusal(["--max-trials", "0"]).includes?("--max-trials needs a whole number from 1 to 100")
+  assert refusal(["--max-trials", "2.5"]).includes?("--max-trials needs a whole number")
+  assert refusal(["--min-limit", "-1"]).includes?("--min-limit needs a rate of 0 or more")
+  assert refusal(["--from"]).includes?("--from needs a value")
+  assert_eq "--to 50 is below --from 100", refusal(["--to", "50"])
+  assert_eq "--to 50 is below --from 80", refusal(["--from", "80", "--to", "50"])
+end
+
+test "a limit is found: the highest rate that held, and the lowest that did not" do
+  r = search(1000.0)
+  assert_eq "limit", r.status
+  assert r.limit <= 1000.0 && r.failed_at > 1000.0
+  assert (r.failed_at - r.limit) / r.limit <= 0.05
+  assert_eq 0, r.exit_code
+  assert_eq "limit", r.reason
+  assert_eq r.trials.size, r.trials.map(&.rate).uniq.size
+  assert r.trials.last.rate != r.limit || r.trials.last.passed
+end
+
+test "no rate holding is exit 1, naming the lowest rate tried" do
+  r = search(0.1)
+  assert_eq "none", r.status
+  assert_eq 0.0, r.limit
+  assert_eq 1.0, r.failed_at
+  assert_eq 1, r.exit_code
+  assert_eq "no_rate_holds", r.reason
+end
+
+test "--min-limit turns a limit that is too low into exit 1, and leaves a high one alone" do
+  low = search(400.0, ["--min-limit", "500"])
+  assert_eq "limit", low.status
+  assert low.limit < 500.0
+  assert_eq 1, low.exit_code
+  assert_eq "below_minimum", low.reason
+  ok = search(2000.0, ["--min-limit", "500"])
+  assert_eq 0, ok.exit_code
+  assert_eq "limit", ok.reason
+end
+
+test "a cap is as far as it goes, and holding there is a result" do
+  r = search(1.0e9, ["--from", "50", "--to", "300"])
+  assert_eq "capped", r.status
+  assert_eq 300.0, r.limit
+  assert_eq 0.0, r.failed_at
+  assert_eq 0, r.exit_code
+end
+
+test "a service that never fails inside the trials is unbounded, not a limit" do
+  r = search(1.0e9, ["--max-trials", "4"])
+  assert_eq "unbounded", r.status
+  assert_eq 800.0, r.limit
+  assert_eq 4, r.trials.size
+  assert_eq 0, r.exit_code
+end
+
+test "trials that run out leave a bracket that is still true" do
+  r = search(1000.0, ["--max-trials", "5", "--precision", "0.1"])
+  assert_eq "bracket", r.status
+  assert_eq 5, r.trials.size
+  assert r.limit <= 1000.0 && r.failed_at > 1000.0
+end
+
+test "an unreachable target, or a signal, ends the search at that trial with its own code" do
+  seen = [] of Float64
+  gone = drive(options([] of String)[0]) do |rate|
+    seen << rate
+    Trial.new(rate, 0.0, 3_i64, 100.0, 0.0, 0.0, false, ["x"], "target_unreachable", 3)
+  end
+  assert_eq [100.0], seen
+  assert_eq "target_unreachable", gone.status
+  assert_eq 3, gone.exit_code
+  cut = drive(options([] of String)[0]) do |rate|
+    rate < 200.0 ? fake(rate, 1000.0) : Trial.new(rate, 1.0, 1_i64, 0.0, 0.0, 0.0, true, [] of String, "interrupted", 130)
+  end
+  assert_eq ["interrupted"], [cut.status]
+  assert_eq 130, cut.exit_code
+  assert_eq 100.0, cut.limit
+  assert_eq 2, cut.trials.size
+end
+
+test "a trial line says what was tried and what broke; the summary says what held" do
+  plain = Paint.new(false)
+  good = trial_line(1, fake(100.0, 1000.0), plain)
+  assert good.includes?("100/s")
+  assert good.includes?("✔")
+  bad = trial_line(7, fake(1600.0, 1000.0), plain)
+  assert bad.includes?("✘")
+  assert bad.includes?("corrected_p99 900ms <= 250ms")
+  assert bad.includes?("900.0ms") || bad.includes?("900ms")
+  assert bad.includes?("1,600/s")
+end
+
+test "the reports carry the same result: text, Markdown and JSON" do
+  prepared = prepare(["http://h.test/", "--max-p99", "250ms", "-d", "7s", "-c", "3", "--min-limit", "200"], nil, false, false, true) { "" }
+  assert prepared.is_a?(Prepared)
+  p = prepared.as(Prepared)
+  r = drive(p.options) { |rate| fake(rate, 1000.0) }
+  text = summary_text(r, p.options, Paint.new(false))
+  assert text.includes?("LIMIT")
+  # The service held up to 1000, and the search closes in on it from above.
+  assert_eq 1000.0, r.limit
+  assert text.includes?("holds 1,000/s; ")
+  assert text.includes?("/s does not")
+  md = to_markdown(p.plan, p.options, r)
+  assert md.includes?("### ✅ iyl find-limit")
+  assert md.includes?("| Trial | Rate |")
+  json = JSON.parse(to_json_report(p.plan, p.options, r))
+  assert_eq "find-limit", json["mode"].as_s
+  assert_eq r.trials.size.to_i64, json["trials"].as_a.size.to_i64
+  assert_eq r.limit, json["result"]["limit_per_second"].as_f
+  assert_eq "limit", json["result"]["status"].as_s
+  assert_eq 7.0, json["config"]["trial_duration_seconds"].as_f
+  assert_eq 200.0, json["config"]["min_limit_per_second"].as_f
+  assert_eq 0_i64, json["verdict"]["exit_code"].as_i64
+  assert_eq r.trials.map(&.passed), json["trials"].as_a.map { |t| t["passed"].as_bool }
+  none = drive(p.options) { |rate| fake(rate, 0.1) }
+  assert_eq 1_i64, JSON.parse(to_json_report(p.plan, p.options, none))["verdict"]["exit_code"].as_i64
+  assert JSON.parse(to_json_report(p.plan, p.options, none))["result"]["limit_per_second"].raw.nil?
+  assert to_markdown(p.plan, p.options, none).includes?("### ❌")
+end
+
+test "each trial's plan is the run's own, at its rate, held to attaining it" do
+  prepared = prepare(["http://h.test/", "--max-p99", "250ms", "-d", "3s", "--assert-body-contains", "ok"], nil, false, false, true) { "" }
+  p = prepared.as(Prepared)
+  trial_plan = p.plan_for(333.5)
+  assert_eq 333.5, trial_plan.rate
+  assert_eq 3_000_000_000_i64, trial_plan.duration_ns
+  assert trial_plan.fail_on_rate_miss
+  assert_eq "quiet", trial_plan.format
+  assert_eq false, trial_plan.annotations
+  assert_eq ["max-p99"], trial_plan.gates.map(&.name)
+  assert_eq 1, trial_plan.checks.list.size
+end
+
+test "find-limit refuses what it decides itself, and a run it cannot read" do
+  assert prepare(["http://h.test/", "--stages", "10s:5"], nil, false, false, true) { "" }.as(ConfigError).message.includes?("drop --stages")
+  assert prepare(["http://h.test/", "-n", "50"], nil, false, false, true) { "" }.as(ConfigError).message.includes?("drop --requests")
+  assert prepare(["http://h.test/", "--connections", "0"], nil, false, false, true) { "" }.as(ConfigError).message.includes?("--connections")
+  assert prepare([] of String, nil, false, false, true) { "" }.as(ConfigError).message.includes?("no URL")
+  assert prepare(["http://h.test/", "--from", "x"], nil, false, false, true) { "" }.as(ConfigError).message.includes?("--from")
+  # A rate of its own is replaced, not refused: a config file may have one.
+  rate = prepare(["http://h.test/", "--rate", "9"], nil, false, false, true) { "" }.as(Prepared)
+  assert_eq 100.0, rate.plan.rate
+  assert_eq 7.0, rate.plan_for(7.0).rate
+end
+
+test "standard input is read once, however many trials there are" do
+  reads = 0
+  prepared = prepare(["http://h.test/", "-m", "POST", "--body-stdin"], nil, false, false, true) do
+    reads += 1
+    "payload"
+  end.as(Prepared)
+  assert_eq "payload", prepared.plan.body
+  assert_eq "payload", prepared.plan_for(10.0).body
+  assert_eq "payload", prepared.plan_for(20.0).body
+  assert_eq 1, reads
+end

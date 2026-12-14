@@ -1,0 +1,458 @@
+module iyl/limit
+
+# `iyl find-limit URL...`: the highest rate at which the service still holds
+# its gates. Every flag of a run is understood (the URLs, the gates, the
+# assertions, the config file); the rate is the one thing it chooses. Each
+# trial is a paced run at a rate, judged by the same gates as any run, and
+# held to its rate too: a trial that fell short of the rate it was asked for
+# did not hold it, whatever its latencies say.
+
+import std/json::{JSON, Builder}
+import std/format::{sprintf}
+import std/text
+import iyl/cli::{parse_args, valued}
+import iyl/duration::{format_duration}
+import iyl/engine::{run}
+import iyl/fault::{ConfigError}
+import iyl/fdlimit::{reserve}
+import iyl/plan::{Plan, version}
+import iyl/report::{Paint, ms_text, gate_text, grouped, decimal, schema_version}
+import iyl/search::{Search}
+import iyl/settings::{Settings}
+import iyl/verdict::{judge, failure_percent}
+
+# What find-limit itself is asked, apart from the run's flags.
+pub struct Options
+  getter from : Float64
+  getter cap : Float64
+  # The share the gap between the rate that held and the one that did not may
+  # be, of the former, when the search stops (0.05 is 5%).
+  getter precision : Float64
+  getter max_trials : Int32
+  # The limit may not be lower than this, or the command fails; 0 for none.
+  getter min_limit : Float64
+
+  def initialize(@from : Float64, @cap : Float64, @precision : Float64, @max_trials : Int32, @min_limit : Float64)
+  end
+end
+
+# The lowest rate it will go down to.
+FLOOR = 1.0
+
+# What one trial came to.
+pub struct Trial
+  getter rate : Float64
+  getter attained : Float64
+  getter requests : Int64
+  getter failure_percent : Float64
+  getter p50_ms : Float64
+  getter p99_ms : Float64
+  getter passed : Bool
+  # The gates it breached, each as a person reads it.
+  getter breached : Array(String)
+  # Why the search cannot go on, when it cannot: `target_unreachable`,
+  # `interrupted` or `terminated`; nil for a trial that ran as asked.
+  getter stop : String | Nil
+  getter stop_code : Int32
+
+  def initialize(@rate : Float64, @attained : Float64, @requests : Int64, @failure_percent : Float64, @p50_ms : Float64,
+                 @p99_ms : Float64, @passed : Bool, @breached : Array(String), @stop : String | Nil, @stop_code : Int32)
+  end
+end
+
+# How a search ended.
+pub class Result
+  getter trials : Array(Trial)
+  # `limit`, `bracket`, `capped`, `unbounded`, `none` (see iyl/search), or
+  # what stopped it: `target_unreachable`, `interrupted`, `terminated`.
+  getter status : String
+  # The highest rate that held, 0 when none did.
+  getter limit : Float64
+  # The lowest rate that did not, 0 when none failed.
+  getter failed_at : Float64
+  getter exit_code : Int32
+  getter reason : String
+
+  def initialize(@trials : Array(Trial), @status : String, @limit : Float64, @failed_at : Float64, @exit_code : Int32, @reason : String)
+  end
+end
+
+def bad(message : String) : ConfigError
+  ConfigError.new(message)
+end
+
+def number(text : String, flag : String) : Float64 | ConfigError
+  n = text.strip.chomp("%").to_f?
+  n.is_a?(Float64) ? n : bad("#{flag} needs a number, got '#{text}'")
+end
+
+# Takes find-limit's own flags out of the arguments and answers them with the
+# rest, which are the run's. A flag's value is never mistaken for a flag.
+pub def split_options(args : Array(String)) : Tuple(Options, Array(String)) | ConfigError
+  from = 100.0
+  cap = 0.0
+  precision = 0.05
+  max_trials = 12
+  min_limit = 0.0
+  rest = [] of String
+  own = ["--from", "--to", "--precision", "--max-trials", "--min-limit"]
+  i = 0
+  while i < args.size
+    arg = args[i]
+    i += 1
+    if arg == "--"
+      rest << arg
+      while i < args.size
+        rest << args[i]
+        i += 1
+      end
+      break
+    end
+    flag = arg
+    value = nil
+    if arg.starts_with?("--") && arg.includes?("=")
+      eq = arg.index('=').as(Int32)
+      flag = arg[0, eq]
+      value = arg[eq + 1, arg.bytesize - eq - 1]
+    end
+    unless own.includes?(flag)
+      rest << arg
+      # The value of another flag goes with it, whatever it looks like.
+      if value.nil? && valued.includes?(flag) && i < args.size
+        rest << args[i]
+        i += 1
+      end
+      next
+    end
+    if value.nil?
+      return bad("#{flag} needs a value") if i >= args.size
+      value = args[i]
+      i += 1
+    end
+    v = value.as(String)
+    case flag
+    when "--from"
+      n = number(v, flag)!
+      return bad("--from needs a rate above 0, got '#{v}'") unless n > 0.0
+      from = n
+    when "--to"
+      n = number(v, flag)!
+      return bad("--to needs a rate above 0, got '#{v}'") unless n > 0.0
+      cap = n
+    when "--precision"
+      n = number(v, flag)!
+      return bad("--precision needs a percentage above 0 and up to 100, got '#{v}'") unless n > 0.0 && n <= 100.0
+      precision = n / 100.0
+    when "--max-trials"
+      n = v.strip.to_i?
+      return bad("--max-trials needs a whole number from 1 to 100, got '#{v}'") unless n.is_a?(Int32) && n >= 1 && n <= 100
+      max_trials = n
+    when "--min-limit"
+      n = number(v, flag)!
+      return bad("--min-limit needs a rate of 0 or more, got '#{v}'") unless n >= 0.0
+      min_limit = n
+    end
+  end
+  return bad("--to #{sprintf("%g", cap)} is below --from #{sprintf("%g", from)}") if cap > 0.0 && cap < from
+  {Options.new(from, cap, precision, max_trials, min_limit), rest}
+end
+
+# A rate as the text of the flag that sets it.
+def rate_flag(rate : Float64) : String
+  sprintf("%.3f", rate)
+end
+
+# Runs the search, trying each rate it asks for with *try*, and answers how
+# it ended. The measurement is the only thing that touches a
+# service, so the search is the same under a test's stand-in for one.
+pub def drive(options : Options, &try : Float64 -> Trial) : Result
+  search = Search.new(options.from, options.cap, FLOOR, options.precision, options.max_trials)
+  trials = [] of Trial
+  while (rate = search.next_rate).is_a?(Float64)
+    trial = try.call(rate)
+    trials << trial
+    stop = trial.stop
+    if stop.is_a?(String)
+      return Result.new(trials, stop, search.held, search.failed, trial.stop_code, stop)
+    end
+    search.record(rate, trial.passed)
+  end
+  status = search.outcome
+  if status == "none"
+    return Result.new(trials, status, 0.0, search.failed, 1, "no_rate_holds")
+  end
+  if options.min_limit > 0.0 && search.held < options.min_limit
+    return Result.new(trials, status, search.held, search.failed, 1, "below_minimum")
+  end
+  Result.new(trials, status, search.held, search.failed, 0, status)
+end
+
+# One trial: the paced run of *plan*, at *rate*, judged by the plan's gates
+# (which include the rate attained, added by the caller).
+pub def run_trial(plan : Plan, rate : Float64) : Trial
+  outcome = run(plan)
+  verdict = judge(plan, outcome)
+  t = outcome.tally
+  histogram = plan.latency_correction ? t.corrected : t.latency
+  stop = nil
+  case verdict.reason
+  when "target_unreachable", "interrupted", "terminated" then stop = verdict.reason
+  end
+  breached = verdict.breached.map { |g| g.scope == "global" ? "#{g.name}: #{gate_text(g)}" : "#{g.name} [#{g.scope}]: #{gate_text(g)}" }
+  # A trial that ran its schedule out ends at its last answer, which at a low
+  # rate is long before the trial's length: a rate is told over the length.
+  seconds = plan.duration_ns.to_f / 1_000_000_000.0
+  seconds = outcome.elapsed_s if outcome.elapsed_s > seconds
+  attained = seconds > 0.0 ? t.requests.to_f / seconds : 0.0
+  Trial.new(rate, attained, t.requests, failure_percent(t), histogram.percentile(50.0), histogram.percentile(99.0),
+    verdict.exit_code == 0, breached, stop, verdict.exit_code)
+end
+
+# ── reports ────────────────────────────────────────────────────────────────
+
+def rate_text(rate : Float64) : String
+  rate == rate.round ? grouped(rate.to_i64) : sprintf("%.1f", rate)
+end
+
+pub def trial_line(number : Int32, t : Trial, p : Paint) : String
+  mark = t.passed ? p.green("✔") : p.red("✘")
+  failed = sprintf("%.2f%%", t.failure_percent).rjust(7)
+  failed = p.red(failed) if t.failure_percent > 0.0
+  line = "  #{number.to_s.rjust(2)}  #{(rate_text(t.rate) + "/s").rjust(11)}  #{(decimal(t.attained) + "/s").rjust(12)}  #{ms_text(t.p99_ms).rjust(9)}  #{failed}  #{mark}"
+  line += "  " + p.dim(t.breached.join("; ")) unless t.breached.empty?
+  line
+end
+
+pub def header(plan : Plan, options : Options, p : Paint) : String
+  String.build do |io|
+    io << "\n" << p.bold("iyl find-limit #{version}") << "  " << p.cyan(plan.title) << "\n"
+    io << "  " << p.dim("trials of #{format_duration(plan.duration_ns)} · #{plan.connections} connection#{plan.connections == 1 ? "" : "s"} · from #{rate_text(options.from)}/s")
+    io << p.dim(" · up to #{rate_text(options.cap)}/s") if options.cap > 0.0
+    io << p.dim(" · within #{sprintf("%g", options.precision * 100.0)}% · at most #{options.max_trials} trials") << "\n\n"
+    io << "  " << p.dim(" #".ljust(4) + "rate".rjust(11) + "attained".rjust(14) + "p99".rjust(11) + "failed".rjust(9)) << "\n"
+  end
+end
+
+def verdict_line(r : Result) : String
+  case r.status
+  when "limit"   then "holds #{rate_text(r.limit)}/s; #{rate_text(r.failed_at)}/s does not"
+  when "bracket" then "between #{rate_text(r.limit)}/s, which holds, and #{rate_text(r.failed_at)}/s, which does not: the trials ran out before the gap closed"
+  when "capped"  then "holds up to #{rate_text(r.limit)}/s, the most it was asked to try (--to)"
+  when "unbounded"
+    "holds at #{rate_text(r.limit)}/s, the highest it tried, and never failed: raise --max-trials, --from or --to to look higher"
+  when "none"               then "no rate holds: even the lowest it tried, #{rate_text(r.failed_at)}/s, does not"
+  when "target_unreachable" then "the target gave no HTTP answer at all"
+  when "interrupted"        then "interrupted (SIGINT)"
+  else                           "terminated (SIGTERM)"
+  end
+end
+
+pub def summary_text(r : Result, options : Options, p : Paint) : String
+  String.build do |io|
+    io << "\n"
+    word = r.exit_code == 0 ? p.green(p.bold("LIMIT")) : p.red(p.bold(r.exit_code == 3 ? "UNREACHABLE" : (r.exit_code == 1 ? "FAIL" : "INTERRUPTED")))
+    io << word << "  " << verdict_line(r) << "\n"
+    if r.reason == "below_minimum"
+      io << "      " << p.red("below the minimum of #{rate_text(options.min_limit)}/s (--min-limit)") << "\n"
+    end
+    io << p.dim("      #{r.trials.size} trial#{r.trials.size == 1 ? "" : "s"}, exit #{r.exit_code}, #{r.reason}") << "\n"
+  end
+end
+
+pub def to_markdown(plan : Plan, options : Options, r : Result) : String
+  String.build do |io|
+    io << "### " << (r.exit_code == 0 ? "✅" : "❌") << " iyl find-limit: `" << plan.title << "`\n\n"
+    io << "**" << verdict_line(r) << "**"
+    io << " (below the minimum of " << rate_text(options.min_limit) << "/s)" if r.reason == "below_minimum"
+    io << "\n\n| Trial | Rate | Attained | p99 | Failed | |\n|---:|---:|---:|---:|---:|:--|\n"
+    r.trials.each_with_index do |t, i|
+      io << "| " << (i + 1) << " | " << rate_text(t.rate) << "/s | " << decimal(t.attained) << "/s | " << ms_text(t.p99_ms) << " | "
+      io << sprintf("%.2f%%", t.failure_percent) << " | " << (t.passed ? "✅" : "❌ " + t.breached.join("; ")) << " |\n"
+    end
+    io << "\n" << r.trials.size << " trials, exit " << r.exit_code << ", " << r.reason << "\n"
+  end
+end
+
+pub def to_json_report(plan : Plan, options : Options, r : Result) : String
+  JSON.build(2) do |json|
+    json.object do
+      json.field("schema_version", schema_version)
+      json.field("tool") do
+        json.object do
+          json.field("name", "iyl")
+          json.field("version", version)
+        end
+      end
+      json.field("title", plan.title)
+      json.field("mode", "find-limit")
+      json.field("config") do
+        json.object do
+          json.field("trial_duration_seconds", plan.duration_ns.to_f / 1_000_000_000.0)
+          json.field("connections", plan.connections)
+          json.field("from_per_second", options.from)
+          options.cap > 0.0 ? json.field("to_per_second", options.cap) : json.field("to_per_second", nil)
+          json.field("precision_percent", options.precision * 100.0)
+          json.field("max_trials", options.max_trials)
+          options.min_limit > 0.0 ? json.field("min_limit_per_second", options.min_limit) : json.field("min_limit_per_second", nil)
+          cfg = plan.config_path
+          cfg.is_a?(String) ? json.field("config_file", cfg) : json.field("config_file", nil)
+        end
+      end
+      json.field("result") do
+        json.object do
+          json.field("status", r.status)
+          r.limit > 0.0 ? json.field("limit_per_second", r.limit) : json.field("limit_per_second", nil)
+          r.failed_at > 0.0 ? json.field("failed_at_per_second", r.failed_at) : json.field("failed_at_per_second", nil)
+          json.field("trials", r.trials.size)
+        end
+      end
+      json.field("trials") do
+        json.array do
+          r.trials.each_with_index do |t, i|
+            json.object do
+              json.field("trial", i + 1)
+              json.field("rate_per_second", t.rate)
+              json.field("attained_per_second", t.attained)
+              json.field("requests", t.requests)
+              json.field("failure_rate_percent", t.failure_percent)
+              json.field("p50_ms", t.p50_ms)
+              json.field("p99_ms", t.p99_ms)
+              json.field("passed", t.passed)
+              json.field("breached") { json.array { t.breached.each { |b| json.string(b) } } }
+            end
+          end
+        end
+      end
+      json.field("verdict") do
+        json.object do
+          json.field("exit_code", r.exit_code)
+          json.field("reason", r.reason)
+        end
+      end
+    end
+  end
+end
+
+pub def usage : String
+  <<-TEXT
+  iyl find-limit #{version}: the highest rate at which a service still holds its gates.
+
+  Usage: iyl find-limit [options] <url>...
+
+  It runs paced trials of -d (default 10s) at one rate after another: doubling from
+  --from while the gates hold, halving if the first rate does not, then closing in on
+  the rate between the last that held and the first that did not. A trial holds when
+  every gate holds (corrected latency, --max-p99 and the rest, assertions) and the
+  rate asked for was attained. Every option of a run is understood, and the config
+  file; the rate is the one thing it chooses.
+
+        --from RATE             the first rate to try, requests a second (default 100)
+        --to RATE               never try a rate above this (default: none)
+        --precision PCT         stop when the rate that held and the one that did not
+                                are within PCT percent of each other (default 5)
+        --max-trials N          trials at most (default 12)
+        --min-limit RATE        exit 1 if the limit found is below this
+    -o, --output-format FMT     text, json, markdown or quiet (default text)
+        --save PATH             also write the JSON report to PATH
+    -c, --connections N         enough of them to carry the rate: about rate times latency
+    -d, --duration TIME         the length of a trial (default 10s)
+        --warmup TIME           before each trial
+
+  Exit codes: 0 a limit was found, 1 no rate holds or it is below --min-limit, 2 bad usage,
+  3 target unreachable, 130 interrupted, 143 terminated.
+  TEXT
+end
+
+# Everything a search needs that does not change from trial to trial: the
+# plan of a first trial (for the report), find-limit's own options, and what
+# it takes to build the plan of any other rate.
+pub class Prepared
+  getter plan : Plan
+  getter options : Options
+  @rest : Array(String)
+  @settings : Settings | Nil
+  @stdin : String
+  @stdout_tty : Bool
+  @stderr_tty : Bool
+  @no_color : Bool
+
+  def initialize(@plan : Plan, @options : Options, @rest : Array(String), @settings : Settings | Nil, @stdin : String, @stdout_tty : Bool, @stderr_tty : Bool, @no_color : Bool)
+  end
+
+  # The plan of a trial at *rate*: the run's own flags, then the rate, the
+  # attainment gate every trial is held to, and no report of its own.
+  def plan_for(rate : Float64) : Plan
+    held = @stdin
+    made = parse_args(@rest + ["--rate", rate_flag(rate), "--fail-on-rate-miss", "--output-format", "quiet", "--no-annotations"],
+      @stdout_tty, @stderr_tty, @no_color, @settings) { held }
+    # The same arguments built the first plan, so this cannot be refused.
+    made.as(Plan)
+  end
+end
+
+# The arguments after `find-limit`, read into what a search runs on, or why
+# it cannot.
+pub def prepare(args : Array(String), settings : Settings | Nil, stdout_tty : Bool, stderr_tty : Bool, no_color : Bool, &read_stdin : -> String) : Prepared | ConfigError
+  split = split_options(args)
+  return split if split.is_a?(ConfigError)
+  options = split[0]
+  rest = split[1]
+  # Standard input is read once, however many trials there are.
+  stdin = ""
+  held = false
+  first = parse_args(rest + ["--rate", rate_flag(options.from)], stdout_tty, stderr_tty, no_color, settings) do
+    held = true
+    stdin = read_stdin.call
+    stdin
+  end
+  return first if first.is_a?(ConfigError)
+  return bad("find-limit: nothing to run") unless first.is_a?(Plan)
+  return bad("find-limit chooses the rate itself: drop --stages") if first.staged?
+  return bad("find-limit runs trials of a length, not a request count: drop --requests") if first.requests > 0
+  Prepared.new(first, options, rest, settings, stdin, stdout_tty, stderr_tty, no_color)
+end
+
+# Runs the subcommand on the arguments after `find-limit`; prints, and
+# answers the exit code.
+pub def run_find_limit(args : Array(String), settings : Settings | Nil, stdout_tty : Bool, stderr_tty : Bool, no_color : Bool, &read_stdin : -> String) : Int32
+  if args.any? { |a| a == "-h" || a == "--help" }
+    puts usage
+    return 0
+  end
+  prepared = prepare(args, settings, stdout_tty, stderr_tty, no_color) { read_stdin.call }
+  if prepared.is_a?(ConfigError)
+    STDERR.puts "iyl: #{prepared.message}"
+    return 2
+  end
+  base = prepared.plan
+  options = prepared.options
+  problem = reserve(base.connections)
+  unless problem.nil?
+    STDERR.puts "iyl: #{problem}"
+    return 2
+  end
+  format = base.format
+  format = "text" if format == "csv" || format == "junit"
+  paint = Paint.new(base.color && format == "text")
+  print header(base, options, paint) if format == "text"
+  STDOUT.flush
+  count = 0
+  result = drive(options) do |rate|
+    trial = run_trial(prepared.plan_for(rate), rate)
+    count += 1
+    if format == "text"
+      puts trial_line(count, trial, paint)
+      STDOUT.flush
+    end
+    trial
+  end
+  save = base.save_path
+  File.write(save, to_json_report(base, options, result) + "\n") if save.is_a?(String)
+  case format
+  when "json"     then puts to_json_report(base, options, result)
+  when "markdown" then print to_markdown(base, options, result)
+  when "text"     then print summary_text(result, options, paint)
+  end
+  STDOUT.flush
+  result.exit_code
+end
