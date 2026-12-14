@@ -99,8 +99,10 @@ iyl --urls-file urls.txt -d 30s -c 50 \
 
 | Output | |
 |---|---|
-| `-o, --output-format FMT` | `text`, `json`, `csv`, `markdown` or `quiet` (`--json` for short) |
+| `-o, --output-format FMT` | `text`, `json`, `csv`, `markdown`, `junit` or `quiet` (`--json` for short) |
 | `--save PATH` | also write the JSON report to PATH |
+| `--junit PATH` | also write a [JUnit XML report](#junit-and-github-annotations) to PATH |
+| `--annotations`, `--no-annotations` | GitHub Actions [workflow commands](#junit-and-github-annotations) on stderr (default: when `GITHUB_ACTIONS` is `true`) |
 | `--timeline-interval TIME` | width of a slice of the report's [timeline](#timeline) (default `1s`, at least `100ms`) |
 | `--progress`, `--no-progress` | live line on stderr (default: when stderr is a terminal) |
 | `--no-color` | plain text; `NO_COLOR` does the same |
@@ -200,6 +202,40 @@ its unit (`1.5s`).
 A `--url-threshold` whose pattern matches none of the URLs under load is a
 usage error, so a renamed endpoint fails the build instead of quietly losing
 its gate.
+
+### JUnit and GitHub annotations
+
+CI systems already know how to show a test that failed. `--junit PATH` writes
+the run as a JUnit report beside whatever else is printed (`-o junit` prints it
+instead): one test suite, and a test case for
+
+- `run`, an error when the run did not end as asked (`target_unreachable`,
+  `interrupted`, `terminated`);
+- every gate evaluated, named by its flag (`max-p99`, `max-fail-rate [/search]`,
+  `baseline p99`), a failure when it breached, with what it read and the limit:
+  `corrected_p99 3.46s <= 300.0ms`;
+- every assertion, a failure when more than `--max-assertion-fail-rate` percent
+  of the answers broke it, with how many did and the first sentence it failed with.
+
+The suite's properties carry the numbers a dashboard may plot: requests, req/s,
+failure rate, p50, p99, the exit code.
+
+```yaml
+- run: iyl http://localhost:3000/api -d 30s --max-p99 250 --junit iyl.xml
+- uses: mikepenz/action-junit-report@v5
+  if: always()
+  with:
+    report_paths: iyl.xml
+```
+
+Under GitHub Actions, iyl also writes [workflow
+commands](https://docs.github.com/actions/reference/workflow-commands-for-github-actions)
+on standard error, so a breach is an annotation on the run rather than a line to
+find in a log: an `::error` for each gate breached, each assertion past its
+tolerance and an unreachable target, a `::warning` for a run cut short, and one
+`::notice` with the run in a line. It is on when `GITHUB_ACTIONS` is `true`;
+`--annotations` and `--no-annotations` decide it elsewhere. Standard output is
+untouched, so `-o json` or `-o markdown` still pipe cleanly.
 
 ### Comparing two runs
 
@@ -396,6 +432,7 @@ TLS under a test CA (`test/fixtures`), and a proxy that tunnels.
 | `iyl/check` | assertions on a body, read and judged |
 | `iyl/timeline` | the run a slice at a time |
 | `iyl/compare` | `iyl compare`: two reports against each other |
+| `iyl/ci` | the JUnit report and GitHub annotations |
 | `iyl/verdict` | gates, the baseline comparison, the exit code |
 | `iyl/report` | text, JSON, CSV and Markdown |
 | `iyl/duration` | `1h30m` and friends |
