@@ -1,0 +1,57 @@
+module test/timeline_test
+
+import iyl/timeline::{Timeline}
+
+SEC = 1_000_000_000_i64
+
+test "answers fall in the slice their last byte arrived in, gaps kept" do
+  tl = Timeline.new(10_i64 * SEC, SEC)
+  tl.answer(10_i64 * SEC + 200_000_000_i64, true, 1.0, 1.0)
+  tl.answer(10_i64 * SEC + 900_000_000_i64, false, 3.0, 3.0)
+  tl.answer(13_i64 * SEC + 500_000_000_i64, true, 2.0, 40.0)
+  tl.fault(13_i64 * SEC + 600_000_000_i64)
+  assert_eq 4, tl.slices.size
+  assert_eq [2_i64, 0_i64, 0_i64, 2_i64], tl.slices.map(&.requests)
+  assert_eq 1_i64, tl.slices[0].failed
+  assert_eq 1_i64, tl.slices[3].faults
+  assert_eq 0_i64, tl.slices[1].answers
+  assert_in_delta 40.0, tl.slices[3].corrected.percentile(99.0), 0.5
+  assert_in_delta 2.0, tl.slices[3].latency.percentile(99.0), 0.1
+  assert !tl.capped
+end
+
+test "an answer before the origin lands in the first slice" do
+  tl = Timeline.new(5_i64 * SEC, SEC)
+  tl.answer(4_i64 * SEC, true, 1.0, 1.0)
+  assert_eq [1_i64], tl.slices.map(&.requests)
+end
+
+test "slices past the cap are counted in the last one, and say so" do
+  tl = Timeline.new(0_i64, SEC)
+  tl.answer(3599_i64 * SEC, true, 1.0, 1.0)
+  assert !tl.capped
+  tl.answer(9000_i64 * SEC, true, 1.0, 1.0)
+  assert tl.capped
+  assert_eq 3600, tl.slices.size
+  assert_eq 2_i64, tl.slices[3599].requests
+end
+
+test "a run's slices are counted to its end, empty ones included" do
+  tl = Timeline.new(0_i64, SEC)
+  tl.answer(500_000_000_i64, true, 1.0, 1.0)
+  assert_eq 1, tl.count_for(SEC)
+  assert_eq 5, tl.count_for(4_i64 * SEC + 1)
+  tl.answer(7_i64 * SEC, true, 1.0, 1.0)
+  assert_eq 8, tl.count_for(2_i64 * SEC)
+end
+
+test "merging two workers' timelines adds slice by slice" do
+  a = Timeline.new(0_i64, SEC)
+  b = Timeline.new(0_i64, SEC)
+  a.answer(100_000_000_i64, true, 1.0, 1.0)
+  b.answer(200_000_000_i64, true, 2.0, 2.0)
+  b.answer(2_i64 * SEC + 1, true, 3.0, 3.0)
+  a.merge(b)
+  assert_eq [2_i64, 0_i64, 1_i64], a.slices.map(&.requests)
+  assert_eq 3_i64, a.slices.sum(&.requests)
+end

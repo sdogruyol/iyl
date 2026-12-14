@@ -1,0 +1,104 @@
+module iyl/timeline
+
+import iyl/histogram::{Histogram}
+
+# Slices a run keeps at most; answers past the last one are counted in it, and
+# the timeline says it was capped.
+MAX_SLICES = 3600
+
+# One slice of the run: what was answered in a stretch of it, by the time the
+# answers came in.
+pub class Slice
+  getter answers : Int64
+  # Answers that failed, by status or an assertion.
+  getter failed : Int64
+  getter faults : Int64
+  getter latency : Histogram
+  getter corrected : Histogram
+
+  def initialize
+    @answers = 0_i64
+    @failed = 0_i64
+    @faults = 0_i64
+    @latency = Histogram.new(dense: false)
+    @corrected = Histogram.new(dense: false)
+  end
+
+  # Requests that came to an end here, answered or not.
+  def requests : Int64
+    @answers + @faults
+  end
+
+  def answer(ok : Bool, service_ms : Float64, corrected_ms : Float64) : Nil
+    @answers += 1
+    @failed += 1 unless ok
+    @latency.record(service_ms)
+    @corrected.record(corrected_ms)
+  end
+
+  def fault : Nil
+    @faults += 1
+  end
+
+  def merge(other : Slice) : Nil
+    @answers += other.answers
+    @failed += other.failed
+    @faults += other.faults
+    @latency.merge(other.latency)
+    @corrected.merge(other.corrected)
+  end
+end
+
+# What the run did, a slice at a time: the same requests the whole-run numbers
+# hold, split by when their answer came, so a stall or a slow climb shows
+# where it happened instead of averaging away. Empty slices are kept: a gap
+# is the point.
+pub class Timeline
+  getter origin_ns : Int64
+  getter width_ns : Int64
+  getter slices : Array(Slice)
+  getter capped : Bool
+
+  def initialize(@origin_ns : Int64, @width_ns : Int64)
+    @slices = [] of Slice
+    @capped = false
+  end
+
+  def slice_at(end_ns : Int64) : Slice
+    index = end_ns > @origin_ns ? ((end_ns - @origin_ns) // @width_ns).to_i64 : 0_i64
+    if index >= MAX_SLICES.to_i64
+      index = (MAX_SLICES - 1).to_i64
+      @capped = true
+    end
+    while @slices.size <= index.to_i32
+      @slices << Slice.new
+    end
+    @slices[index.to_i32]
+  end
+
+  def answer(end_ns : Int64, ok : Bool, service_ms : Float64, corrected_ms : Float64) : Nil
+    slice_at(end_ns).answer(ok, service_ms, corrected_ms)
+  end
+
+  def fault(end_ns : Int64) : Nil
+    slice_at(end_ns).fault
+  end
+
+  # Slices to report for a run of *elapsed_ns*: those with something in them,
+  # and the empty ones after them up to the run's end.
+  def count_for(elapsed_ns : Int64) : Int32
+    due = ((elapsed_ns + @width_ns - 1) // @width_ns).to_i32
+    due = MAX_SLICES if due > MAX_SLICES
+    @slices.size > due ? @slices.size : due
+  end
+
+  def merge(other : Timeline) : Nil
+    @capped = true if other.capped
+    other.slices.each_with_index do |s, i|
+      while @slices.size <= i
+        @slices << Slice.new
+      end
+      @slices[i].merge(s)
+    end
+  end
+end
