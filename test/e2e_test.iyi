@@ -133,9 +133,11 @@ group do |g|
     end
 
     # A rate any machine keeps, debug build and shared CI runner included:
-    # what is held is the bookkeeping, not the machine's speed.
+    # what is held is the bookkeeping, not the machine's speed. The 99%
+    # attainment gate is left to the stalled-target test below: over one
+    # second a platform timer that fires 16 ms late (Windows) is already 1.6%.
     test "a paced run keeps to its schedule" do
-      plan, outcome, verdict = load(["#{base}/ok", "-d", "1s", "-q", "50", "-c", "4", "--fail-on-rate-miss"])
+      plan, outcome, verdict = load(["#{base}/ok", "-d", "1s", "-q", "50", "-c", "4"])
       t = outcome.tally
       assert_eq 50_i64, outcome.scheduled
       assert_eq 0_i64, outcome.skipped
@@ -144,13 +146,14 @@ group do |g|
     end
 
     test "a stalled target is charged for the wait it caused" do
-      plan, outcome, verdict = load(["#{base}/slow/100", "-d", "1s", "-q", "40", "-c", "1", "--max-p99", "250"])
+      plan, outcome, verdict = load(["#{base}/slow/100", "-d", "1s", "-q", "40", "-c", "1", "--max-p99", "250", "--fail-on-rate-miss"])
       t = outcome.tally
       assert outcome.skipped >= 15, "skipped #{outcome.skipped}"
       assert t.latency.percentile(99.0) < 250.0
       assert t.corrected.percentile(99.0) > 500.0
       assert_eq 1, verdict.exit_code
       assert_eq "corrected_p99", verdict.breached.first.metric
+      assert_eq ["max-p99", "fail-on-rate-miss"], verdict.breached.map(&.name)
       _, _, off = load(["#{base}/slow/100", "-d", "1s", "-q", "40", "-c", "1", "--max-p99", "250", "--latency-correction", "off"])
       assert_eq 0, off.exit_code
     end
