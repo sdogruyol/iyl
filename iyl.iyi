@@ -7,6 +7,8 @@ import iyl/plan::{version}
 import iyl/engine::{run}
 import iyl/fdlimit::{reserve}
 import iyl/compare::{run_compare}
+import iyl/config::{choose, load}
+import iyl/settings::{Settings}
 import iyl/verdict::{judge}
 import iyl/report::{to_text, to_json, to_csv, to_markdown}
 import iyl/ci::{to_junit, to_annotations}
@@ -16,7 +18,20 @@ import iyl/ci::{to_junit, to_annotations}
 args = Program.args
 exit run_compare(args[1, args.size - 1], Term.tty?(STDOUT), !Program.env("NO_COLOR").nil?) if args.size > 0 && args[0] == "compare"
 
-parsed = parse_args(Program.args, Term.tty?(STDOUT), Term.tty?(STDERR), !Program.env("NO_COLOR").nil?) { STDIN.read_all }
+choice = choose(args)
+if choice.is_a?(ConfigError)
+  STDERR.puts "iyl: #{choice.message}"
+  exit 2
+end
+# A file's flags are read before the command line's, which then wins; with
+# --help or --version no file is read, so a broken one never hides them.
+settings = load(choice) { |name| Program.env(name) }
+if settings.is_a?(ConfigError)
+  STDERR.puts "iyl: #{settings.message}"
+  exit 2
+end
+
+parsed = parse_args(args, Term.tty?(STDOUT), Term.tty?(STDERR), !Program.env("NO_COLOR").nil?, settings) { STDIN.read_all }
 
 case parsed
 in Help

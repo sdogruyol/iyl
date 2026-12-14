@@ -9,6 +9,7 @@ import std/math::{Math}
 import std/x509::{Certificate, X509Error}
 import std/json::{JSON}
 import iyl/fault::{ConfigError}
+import iyl/settings::{Settings}
 import iyl/check::{Checks, Assertion, body_assertion, parse_json_assertion}
 import iyl/duration::{parse_duration}
 import iyl/target::{Target, parse_target}
@@ -34,7 +35,7 @@ pub def gate_names : Array(String)
 end
 
 # Flags that take a value, by every spelling.
-def valued : Array(String)
+pub def valued : Array(String)
   ["-n", "--requests", "-d", "--duration", "-c", "--connections", "-w", "--workers",
    "-q", "--rate", "--warmup", "--timeout", "--request-timeout", "--max-redirects",
    "-m", "--method", "-b", "--body", "--body-file", "-H", "--header", "-a", "--basic-auth",
@@ -44,14 +45,14 @@ def valued : Array(String)
    "--max-p50", "--max-p75", "--max-p90", "--max-p95", "--max-p99", "--max-p999",
    "--max-avg", "--max-latency", "--min-rps", "--max-fail-rate",
    "--assert-body-contains", "--assert-body-not-contains", "--assert-json", "--assert-max-body",
-   "--max-assertion-fail-rate", "--timeline-interval", "--junit"]
+   "--max-assertion-fail-rate", "--timeline-interval", "--junit", "--config", "--profile"]
 end
 
 # Flags that stand alone.
-def switches : Array(String)
+pub def switches : Array(String)
   ["-h", "--help", "-V", "--version", "--body-stdin", "--disable-keepalive", "--no-keepalive",
    "-L", "--follow-redirects", "--random-path", "--json", "--progress", "--no-progress",
-   "--no-color", "--annotations", "--no-annotations", "--fail-on-error", "--fail-on-transport-error", "--fail-on-rate-miss"]
+   "--no-color", "--no-config", "--annotations", "--no-annotations", "--fail-on-error", "--fail-on-transport-error", "--fail-on-rate-miss"]
 end
 
 def unknown(flag : String) : ConfigError
@@ -114,20 +115,23 @@ end
 
 # The URLs of a file, one a line, each optionally after its method:
 # `POST https://api.test/orders`. Blank lines and `#` comments are skipped.
+# `URL`, or `METHOD URL`: nil for anything else.
+pub def url_entry(line : String) : Tuple(String, String | Nil) | Nil
+  words = line.split
+  return {words[1], words[0].upcase} if words.size == 2
+  return {words[0], nil} if words.size == 1
+  nil
+end
+
 def read_urls_file(path : String) : Array(Tuple(String, String | Nil)) | ConfigError
   return ConfigError.new("--urls-file #{path} does not exist") unless File.exists?(path)
   found = [] of Tuple(String, String | Nil)
   File.read(path).lines.each do |raw|
     line = raw.strip
     next if line.empty? || line.starts_with?("#")
-    words = line.split
-    if words.size == 2
-      found << {words[1], words[0].upcase}
-    elsif words.size == 1
-      found << {words[0], nil}
-    else
-      return ConfigError.new("--urls-file #{path}: cannot read '#{line}': write a URL, or a method and a URL")
-    end
+    entry = url_entry(line)
+    return ConfigError.new("--urls-file #{path}: cannot read '#{line}': write a URL, or a method and a URL") if entry.nil?
+    found << entry
   end
   return ConfigError.new("--urls-file #{path} holds no URL") if found.empty?
   found
@@ -149,7 +153,9 @@ end
 # Reads the command line into a plan, or says why it cannot run. The
 # terminal flags decide what is shown live and in color; the block reads
 # standard input, called only for `--body-stdin`.
-pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, no_color : Bool, &read_stdin : -> String) : Plan | Help | ShowVersion | ConfigError
+pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, no_color : Bool, settings : Settings | Nil = nil, &read_stdin : -> String) : Plan | Help | ShowVersion | ConfigError
+  # A config file's flags come first, so what the command line says wins.
+  args = settings.args + args if settings.is_a?(Settings)
   urls = [] of Tuple(String, String | Nil)
   requests = 0_i64
   duration_ns = 0_i64
@@ -353,6 +359,9 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     when "--timeline-interval"
       timeline_ns = parse_duration(v, flag)!
       return ConfigError.new("#{flag} must be at least 100ms") if timeline_ns < 100_000_000_i64
+    when "--config", "--profile"
+      # Read before the command line, by iyl/config, which chose the file.
+      nil
     when "--baseline" then baseline_path = v
     when "--max-regression"
       n = v.strip.chomp("%").to_f?
@@ -360,10 +369,21 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
       max_regression = n
     else
       name = flag[2, flag.bytesize - 2]
-      gates << Gate.new(name, "global", gate_limit(name, v, flag)!)
+      limit = gate_limit(name, v, flag)!
+      # One global gate of a kind: a later flag (the command line, over a
+      # file) replaces an earlier one instead of adding a second.
+      gates = gates.reject { |g| g.name == name && g.scope == "global" }
+      gates << Gate.new(name, "global", limit)
     end
   end
 
+  if urls.empty? && settings.is_a?(Settings)
+    settings.urls.each do |line|
+      entry = url_entry(line)
+      return ConfigError.new("#{settings.path}: cannot read the URL '#{line}': write a URL, or a method and a URL") if entry.nil?
+      urls << entry
+    end
+  end
   if path = urls_file
     read_urls_file(path)!.each { |pair| urls << pair }
   end
@@ -444,7 +464,8 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     rate, timeout_ms, request_timeout_ns, keepalive, follow, max_redirects, proxy, proxy_auth, cacert, random_path,
     success, success_text, format, save_path, progress, color && format == "text", correction, List.new(gates),
     fail_on_error, fail_on_transport, fail_on_rate_miss, baseline_path, baseline_text, max_regression,
-    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate), timeline_ns, junit_path, annotations)
+    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate), timeline_ns, junit_path, annotations,
+    settings.is_a?(Settings) ? settings.path : nil)
 end
 
 pub def usage : String
@@ -486,6 +507,11 @@ pub def usage : String
         --proxy URL             send through an HTTP proxy (CONNECT for https)
         --cacert PATH           trust the certificates in this PEM file, not the system's
         --success-status LIST   statuses that count as success (default 200-299), e.g. 200-299,304
+
+  Config (iyl.toml in the working directory is read unless told otherwise; see the README):
+        --config PATH           read this file instead
+        --no-config             read none
+        --profile NAME          apply [profile.NAME] of the file over its top level
 
   Output:
     -o, --output-format FMT     text, json, csv, markdown, junit or quiet (default text)

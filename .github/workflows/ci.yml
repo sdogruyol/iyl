@@ -76,3 +76,28 @@ jobs:
           grep -q 'name="max-p99"' result.xml
           # A flag-less run under GITHUB_ACTIONS writes its notice on stderr.
           bin/iyl http://127.0.0.1:3000/ -n 20 --no-progress -o quiet 2>&1 | grep -q '^::notice title=iyl::'
+
+      - name: Config file
+        shell: bash
+        run: |
+          mkdir cfg && cd cfg
+          cat > iyl.toml <<'EOF'
+          url = "http://127.0.0.1:3000/json"
+          requests = 40
+          connections = 2
+          progress = false
+          assert-json = [".status == ok"]
+          [headers]
+          X-Run = "${GITHUB_RUN_ID}"
+          [profile.broken]
+          assert-json = [".n > 5"]
+          EOF
+          # iyl.toml here is found by itself; the command line is read after it.
+          ../bin/iyl --no-annotations --json | grep -q '"config_file": "iyl.toml"'
+          ../bin/iyl -n 5 -o quiet --no-annotations
+          status=0
+          ../bin/iyl --profile broken -o quiet --no-annotations || status=$?
+          test "$status" = 1
+          status=0
+          ../bin/iyl --no-config -o quiet || status=$?
+          test "$status" = 2

@@ -1,0 +1,314 @@
+module iyl/config
+
+# `iyl.toml`: the flags of a run written down once, in a file a repository
+# keeps. A key is a long flag without its dashes (`max-p99 = "250ms"` is
+# `--max-p99 250ms`), so the file has no vocabulary of its own to learn and no
+# second place where a value is checked: it is turned into the arguments the
+# command line would have held, and read by the same code, before the
+# command line itself is.
+
+import std/toml::{TOML, TOMLError, Any}
+import std/levenshtein
+import std/text
+import iyl/fault::{ConfigError}
+import iyl/settings::{Settings}
+import iyl/cli::{valued, switches}
+
+# The file looked for in the working directory when none is named.
+DEFAULT_FILE = "iyl.toml"
+
+# Which file the command line asks for, and which profile of it.
+pub struct Choice
+  getter path : String | Nil
+  getter none : Bool
+  getter profile : String | Nil
+  # `--help` or `--version` was asked for: nothing else is read.
+  getter informational : Bool
+
+  def initialize(@path : String | Nil, @none : Bool, @profile : String | Nil, @informational : Bool)
+  end
+end
+
+# Reads `--config`, `--no-config` and `--profile` off the arguments, skipping
+# the values of the other flags so that `-H '--config'` is a header.
+pub def choose(args : Array(String)) : Choice | ConfigError
+  path = nil
+  none = false
+  profile = nil
+  informational = false
+  i = 0
+  while i < args.size
+    arg = args[i]
+    i += 1
+    break if arg == "--"
+    next unless arg.starts_with?("-") && arg != "-"
+    informational = true if arg == "-h" || arg == "--help" || arg == "-V" || arg == "--version"
+    flag = arg
+    value = nil
+    if arg.starts_with?("--") && arg.includes?("=")
+      eq = arg.index('=').as(Int32)
+      flag = arg[0, eq]
+      value = arg[eq + 1, arg.bytesize - eq - 1]
+    elsif !arg.starts_with?("--") && arg.bytesize > 2 && valued.includes?(arg[0, 2])
+      next
+    end
+    if flag == "--no-config"
+      none = true
+    elsif valued.includes?(flag)
+      if value.nil?
+        if i >= args.size
+          # Left for the command line's own reader to refuse.
+          break
+        end
+        value = args[i]
+        i += 1
+      end
+      path = value if flag == "--config"
+      profile = value if flag == "--profile"
+    end
+  end
+  return ConfigError.new("--config and --no-config contradict each other") if none && path.is_a?(String)
+  Choice.new(path, none, profile, informational)
+end
+
+# Everything a file's tables and keys add up to for one layer: the flags, and
+# the URLs when the layer names any.
+class Layer
+  getter args : Array(String)
+  getter urls : Array(String)
+  property named_urls : Bool
+
+  def initialize
+    @args = [] of String
+    @urls = [] of String
+    @named_urls = false
+  end
+end
+
+# Keys that are switches in the file as `true` or `false`: the flag for
+# each, nil where that value is the default and needs none.
+def boolean_flags(key : String) : Tuple(String | Nil, String | Nil) | Nil
+  case key
+  when "follow-redirects"        then {"--follow-redirects", nil}
+  when "random-path"             then {"--random-path", nil}
+  when "fail-on-error"           then {"--fail-on-error", nil}
+  when "fail-on-transport-error" then {"--fail-on-transport-error", nil}
+  when "fail-on-rate-miss"       then {"--fail-on-rate-miss", nil}
+  when "progress"                then {"--progress", "--no-progress"}
+  when "annotations"             then {"--annotations", "--no-annotations"}
+  when "color"                   then {nil, "--no-color"}
+  when "keepalive"               then {nil, "--disable-keepalive"}
+  else                                nil
+  end
+end
+
+# Flags the command line may repeat, and the file as an array.
+REPEATED = ["--header", "--cookie", "--url-threshold", "--assert-json", "--assert-body-contains", "--assert-body-not-contains"]
+
+# For the command line alone: what a file cannot say.
+COMMAND_LINE_ONLY = ["help", "version", "body-stdin", "config", "no-config", "json"]
+
+def known_keys : Array(String)
+  keys = ["url", "urls", "headers", "profile", "keepalive", "color", "progress", "annotations"]
+  valued.each { |f| keys << f[2, f.bytesize - 2] if f.starts_with?("--") }
+  switches.each do |f|
+    next unless f.starts_with?("--")
+    key = f[2, f.bytesize - 2]
+    keys << key unless COMMAND_LINE_ONLY.includes?(key) || key.starts_with?("no-") || keys.includes?(key)
+  end
+  keys.reject { |k| COMMAND_LINE_ONLY.includes?(k) }
+end
+
+def unknown_key(where : String, key : String) : ConfigError
+  if COMMAND_LINE_ONLY.includes?(key) || key == "no-config"
+    return ConfigError.new("#{where}: '#{key}' is for the command line; a file cannot set it")
+  end
+  guess = Levenshtein.find(key, known_keys)
+  hint = guess.is_a?(String) ? " Did you mean #{guess}?" : ""
+  ConfigError.new("#{where}: unknown key '#{key}'.#{hint}")
+end
+
+# `${NAME}` in a string is the environment variable's value, so a token is
+# never written in the file; one that is not set is an error, not an empty
+# string. `$${` is a literal `${`.
+pub def expand(text : String, where : String, key : String, &env : String -> (String | Nil)) : String | ConfigError
+  return text unless text.includes?("${")
+  out = String.build do |io|
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text[i] == '$' && i + 2 < n && text[i + 1] == '$' && text[i + 2] == '{'
+        io << "${"
+        i += 3
+      elsif text[i] == '$' && i + 1 < n && text[i + 1] == '{'
+        close = text.index('}', i + 2)
+        return ConfigError.new("#{where}: #{key} has a '${' that never closes") if close.nil?
+        name = text[i + 2, close - i - 2]
+        value = env.call(name)
+        return ConfigError.new("#{where}: #{key} uses ${#{name}}, which is not set") if value.nil?
+        io << value
+        i = close + 1
+      else
+        io << text[i]
+        i += 1
+      end
+    end
+  end
+  out
+end
+
+def kind_of(value : Any) : String
+  value.kind_name
+end
+
+# A scalar of the file as the text a flag takes.
+def scalar(value : Any, where : String, key : String, &env : String -> (String | Nil)) : String | ConfigError
+  if s = value.as_s?
+    return expand(s, where, key) { |name| env.call(name) }
+  end
+  if i = value.as_i?
+    return i.to_s
+  end
+  if f = value.as_f?
+    return f.to_s
+  end
+  ConfigError.new("#{where}: #{key} is #{kind_of(value)}, and takes a string or a number")
+end
+
+def add_header(layer : Layer, where : String, text : String) : Nil
+  layer.args << "--header"
+  layer.args << text
+end
+
+# One table or the top level, into *layer*.
+def collect(table : Hash(String, Any), where : String, layer : Layer, top : Bool, &env : String -> (String | Nil)) : ConfigError | Nil
+  table.each do |key, value|
+    if key == "profile"
+      return ConfigError.new("#{where}: 'profile' holds the profiles, and only the top level may have it") unless top
+      next
+    end
+    if key == "url" || key == "urls"
+      items = value.as_a? || [value]
+      items.each do |item|
+        text = item.as_s?
+        return ConfigError.new("#{where}: #{key} takes a URL, or a list of them, as strings") if text.nil?
+        got = expand(text, where, key) { |name| env.call(name) }
+        return got if got.is_a?(ConfigError)
+        layer.urls << got
+      end
+      layer.named_urls = true
+      next
+    end
+    if key == "headers"
+      headers = value.as_h?
+      return ConfigError.new("#{where}: headers is a table of names and values, [headers]") if headers.nil?
+      headers.each do |name, v|
+        text = v.as_s?
+        return ConfigError.new("#{where}: header #{name} takes a string") if text.nil?
+        got = expand(text, where, "header #{name}") { |n| env.call(n) }
+        return got if got.is_a?(ConfigError)
+        add_header(layer, where, "#{name}: #{got}")
+      end
+      next
+    end
+    flag = "--#{key}"
+    booleans = boolean_flags(key)
+    if booleans.is_a?(Tuple)
+      on = value.as_bool?
+      return ConfigError.new("#{where}: #{key} is true or false, not #{kind_of(value)}") if on.nil?
+      chosen = on ? booleans[0] : booleans[1]
+      layer.args << chosen if chosen.is_a?(String)
+      next
+    end
+    return unknown_key(where, key) if COMMAND_LINE_ONLY.includes?(key) || !valued.includes?(flag)
+    if key == "latency-correction" && !value.as_bool?.nil?
+      layer.args << flag
+      layer.args << (value.as_bool ? "on" : "off")
+      next
+    end
+    if REPEATED.includes?(flag)
+      items = value.as_a? || [value]
+      items.each do |item|
+        text = scalar(item, where, key) { |name| env.call(name) }
+        return text if text.is_a?(ConfigError)
+        layer.args << flag
+        layer.args << text
+      end
+      next
+    end
+    return ConfigError.new("#{where}: #{key} takes one value, not #{kind_of(value)}") if value.as_a? || value.as_h?
+    text = scalar(value, where, key) { |name| env.call(name) }
+    return text if text.is_a?(ConfigError)
+    layer.args << flag
+    layer.args << text
+  end
+  nil
+end
+
+# A file's text read into the settings a run starts from: its top level, and
+# over it the profile asked for (the others are checked, not applied). A profile's scalar keys override the top
+# level's, its repeated keys (headers, assertions, thresholds) add to them,
+# and its URLs replace them.
+pub def parse_config(text : String, path : String, profile : String | Nil, &env : String -> (String | Nil)) : Settings | ConfigError
+  doc = TOML.parse(text)
+  return ConfigError.new("#{path}: #{doc.message}") if doc.is_a?(TOMLError)
+  root = doc.as_h
+  base = Layer.new
+  failed = collect(root, path, base, true) { |name| env.call(name) }
+  return failed if failed.is_a?(ConfigError)
+  chosen = nil
+  profiles = root["profile"]?
+  names = [] of String
+  unless profiles.nil?
+    table = profiles.as_h?
+    return ConfigError.new("#{path}: 'profile' is a table of profiles, [profile.NAME]") if table.nil?
+    table.each do |name, body|
+      names << name
+      inner = body.as_h?
+      return ConfigError.new("#{path}: profile #{name} is a table of keys, [profile.#{name}]") if inner.nil?
+      layer = Layer.new
+      label = "#{path} [profile.#{name}]"
+      # Every profile is checked, so that a typo in the one that runs at
+      # night is found by the run that does not use it. Only the chosen
+      # one's ${VARS} are looked up: another's may be unset here.
+      if profile == name
+        failed = collect(inner, label, layer, false) { |n| env.call(n) }
+        chosen = layer
+      else
+        failed = collect(inner, label, layer, false) { |_| "" }
+      end
+      return failed if failed.is_a?(ConfigError)
+    end
+  end
+  if profile.is_a?(String) && chosen.nil?
+    listed = names.empty? ? "it has none" : "it has #{names.join(", ")}"
+    return ConfigError.new("#{path}: no profile '#{profile}': #{listed}")
+  end
+  args = base.args
+  urls = base.urls
+  if chosen.is_a?(Layer)
+    args = args + chosen.args
+    urls = chosen.urls if chosen.named_urls
+  end
+  Settings.new(path, args, urls)
+end
+
+# The file the command line chose, or `iyl.toml` where there is one, read:
+# nil when no file applies.
+pub def load(choice : Choice, &env : String -> (String | Nil)) : Settings | Nil | ConfigError
+  return nil if choice.informational
+  path = choice.path
+  if path.nil?
+    unless choice.none
+      path = DEFAULT_FILE if File.exists?(DEFAULT_FILE)
+    end
+    if path.nil?
+      profile = choice.profile
+      return ConfigError.new("--profile and --no-config contradict each other") if profile.is_a?(String) && choice.none
+      return ConfigError.new("--profile #{profile} has no file to read it from: there is no #{DEFAULT_FILE} here, and --config names none") if profile.is_a?(String)
+      return nil
+    end
+  end
+  return ConfigError.new("--config #{path} does not exist") unless File.exists?(path)
+  parse_config(File.read(path), path, choice.profile) { |name| env.call(name) }
+end
