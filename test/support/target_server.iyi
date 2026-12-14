@@ -38,6 +38,8 @@ pub def answer(req : Request) : Response
   elsif path.starts_with?("/slow/")
     sleep(number(path, "/slow/"))
     Response.new(200, "ok")
+  elsif path == "/json"
+    Response.new(200, %({"status":"ok","n":3,"items":[{"id":1},{"id":2}]}))
   elsif path == "/redirect"
     Response.new(302, "", {"Location" => "/"})
   elsif path == "/close"

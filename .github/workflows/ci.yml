@@ -47,3 +47,13 @@ jobs:
           bin/target_server 3000 &
           sleep 1
           bin/iyl http://127.0.0.1:3000/ -d 2s -c 8 --max-p99 1s --save result.json -o markdown >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assertions
+        shell: bash
+        run: |
+          bin/iyl http://127.0.0.1:3000/json -n 200 -c 8 --no-progress \
+            --assert-json '.status == ok' --assert-json '.items[1].id == 2' --assert-body-contains '"n":3'
+          # A 200 that says the wrong thing must fail the build: exit 1.
+          status=0
+          bin/iyl http://127.0.0.1:3000/json -n 50 -c 4 --no-progress --assert-json '.n > 5' || status=$?
+          test "$status" = 1
