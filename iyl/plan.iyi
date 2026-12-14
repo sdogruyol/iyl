@@ -86,6 +86,11 @@ pub class Plan
   getter checks : Checks
   # How wide a slice of the timeline is.
   getter timeline_ns : Int64
+  # Where a JUnit XML report is also written, if anywhere.
+  getter junit_path : String | Nil
+  # GitHub Actions annotations: asked for, refused, or nil to follow where
+  # the run is (iyl.iyi reads `GITHUB_ACTIONS`).
+  getter annotations : Bool | Nil
 
   def initialize(@targets : List(Prepared), @method : String, @body : String, @headers : List(Tuple(String, String)),
                  @connections : Int32, @workers : Int32, @requests : Int64, @duration_ns : Int64, @warmup_ns : Int64,
@@ -94,7 +99,7 @@ pub class Plan
                  @cacert : String | Nil, @random_path : Bool, @success : List(Tuple(Int32, Int32)), @success_text : String,
                  @format : String, @save_path : String | Nil, @progress : Bool, @color : Bool, @latency_correction : Bool,
                  @gates : List(Gate), @fail_on_error : Bool, @fail_on_transport_error : Bool, @fail_on_rate_miss : Bool,
-                 @baseline_path : String | Nil, @baseline_text : String | Nil, @max_regression : Float64, @checks : Checks, @timeline_ns : Int64)
+                 @baseline_path : String | Nil, @baseline_text : String | Nil, @max_regression : Float64, @checks : Checks, @timeline_ns : Int64, @junit_path : String | Nil, @annotations : Bool | Nil)
   end
 
   def success?(status : Int32) : Bool

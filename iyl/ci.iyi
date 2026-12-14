@@ -1,0 +1,183 @@
+module iyl/ci
+
+# What a CI system reads a run by: a JUnit XML file, whose test cases are the
+# run's gates and assertions, and GitHub Actions' workflow commands, which put
+# a breach on the pull request instead of in a log.
+
+import std/xml::{escape, escape_attribute, xml_char?}
+import std/format::{sprintf}
+import std/text
+import iyl/plan::{Plan, version}
+import iyl/engine::{Outcome}
+import iyl/verdict::{Verdict, GateResult, requests_per_second, failure_percent}
+import iyl/report::{gate_text, ms_text, grouped, decimal}
+
+# What a test case is called: a global gate by its flag, a scoped one with
+# its pattern, a baseline gate with the metric it held.
+def case_name(g : GateResult) : String
+  return g.name if g.scope == "global"
+  return "baseline #{g.metric}" if g.name == "baseline"
+  "#{g.name} [#{g.scope}]"
+end
+
+# A run that did not end as asked: the one case a gate cannot be blamed for.
+# Nil when it ran to its end.
+def run_problem(verdict : Verdict) : String | Nil
+  case verdict.reason
+  when "target_unreachable" then "the target gave no HTTP answer at all"
+  when "interrupted"        then "the run was interrupted (SIGINT) before it finished"
+  when "terminated"         then "the run was terminated (SIGTERM) before it finished"
+  else                           nil
+  end
+end
+
+# The text of an XML attribute or element: escaped, and with the control
+# characters XML 1.0 has no way to write left out.
+def clean(text : String) : String
+  kept = String.build do |io|
+    text.each_char do |c|
+      io << c if xml_char?(c.ord)
+    end
+  end
+  kept
+end
+
+def attr(text : String) : String
+  escape_attribute(clean(text))
+end
+
+def body(text : String) : String
+  escape(clean(text))
+end
+
+# `<property>` lines: the numbers a dashboard might plot.
+def properties(plan : Plan, outcome : Outcome, verdict : Verdict) : String
+  t = outcome.tally
+  pairs = [{"requests", t.requests.to_s}, {"responses", t.responses.to_s}, {"ok", t.ok.to_s},
+           {"failed", t.failed.to_s}, {"transport_errors", t.faults.to_s},
+           {"requests_per_second", sprintf("%.3f", requests_per_second(outcome))},
+           {"failure_rate_percent", sprintf("%.3f", failure_percent(t))},
+           {"p50_ms", sprintf("%.3f", t.latency.percentile(50.0))},
+           {"p99_ms", sprintf("%.3f", t.latency.percentile(99.0))}]
+  pairs << {"corrected_p99_ms", sprintf("%.3f", t.corrected.percentile(99.0))} if plan.rate > 0.0
+  pairs << {"exit_code", verdict.exit_code.to_s}
+  pairs << {"reason", verdict.reason}
+  pairs << {"iyl_version", version}
+  String.build do |io|
+    io << "    <properties>\n"
+    pairs.each { |pair| io << "      <property name=\"" << attr(pair[0]) << "\" value=\"" << attr(pair[1]) << "\"/>\n" }
+    io << "    </properties>\n"
+  end
+end
+
+# The run as a JUnit report: one testsuite, and a test case for the run
+# itself (an error when it did not end as asked), for every gate evaluated,
+# and for every assertion. An assertion's case fails when the share of
+# answers that broke it is past the tolerance `--max-assertion-fail-rate`.
+pub def to_junit(plan : Plan, outcome : Outcome, verdict : Verdict) : String
+  t = outcome.tally
+  elapsed = sprintf("%.3f", outcome.elapsed_s)
+  problem = run_problem(verdict)
+  cases = String.build do |io|
+    io << "    <testcase classname=\"iyl\" name=\"run\" time=\"" << elapsed << "\""
+    if problem.nil?
+      io << "/>\n"
+    else
+      io << ">\n      <error type=\"" << attr(verdict.reason) << "\" message=\"" << attr(problem) << "\"/>\n    </testcase>\n"
+    end
+    verdict.gates.each do |g|
+      io << "    <testcase classname=\"iyl.gates\" name=\"" << attr(case_name(g)) << "\" time=\"0\""
+      if g.passed
+        io << "/>\n"
+      else
+        text = gate_text(g)
+        io << ">\n      <failure type=\"gate_breached\" message=\"" << attr(text) << "\">" << body("#{case_name(g)}: #{text}") << "</failure>\n    </testcase>\n"
+      end
+    end
+    plan.checks.list.each_with_index do |a, i|
+      c = t.checks[i]
+      share = c.evaluated > 0 ? c.failed.to_f * 100.0 / c.evaluated.to_f : 0.0
+      io << "    <testcase classname=\"iyl.assertions\" name=\"" << attr(a.label) << "\" time=\"0\""
+      if share > plan.checks.max_fail_rate
+        message = "#{grouped(c.failed)} of #{grouped(c.evaluated)} answers broke it"
+        io << ">\n      <failure type=\"assertion_failed\" message=\"" << attr(message) << "\">" << body("#{message}: #{c.sample}") << "</failure>\n    </testcase>\n"
+      else
+        io << "/>\n"
+      end
+    end
+  end
+  failures = verdict.gates.count { |g| !g.passed }
+  tests = 1 + verdict.gates.size + plan.checks.list.size
+  plan.checks.list.each_with_index do |a, i|
+    c = t.checks[i]
+    share = c.evaluated > 0 ? c.failed.to_f * 100.0 / c.evaluated.to_f : 0.0
+    failures += 1 if share > plan.checks.max_fail_rate
+  end
+  errors = problem.nil? ? 0 : 1
+  name = "iyl: #{plan.title}"
+  counts = "tests=\"#{tests}\" failures=\"#{failures}\" errors=\"#{errors}\" skipped=\"0\" time=\"#{elapsed}\""
+  String.build do |io|
+    io << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    io << "<testsuites name=\"iyl\" tests=\"#{tests}\" failures=\"#{failures}\" errors=\"#{errors}\" time=\"#{elapsed}\">\n"
+    io << "  <testsuite name=\"" << attr(name) << "\" " << counts << ">\n"
+    io << properties(plan, outcome, verdict)
+    io << cases
+    io << "    <system-out>" << body(summary_line(plan, outcome, verdict)) << "</system-out>\n"
+    io << "  </testsuite>\n</testsuites>\n"
+  end
+end
+
+# The run in one line, as a log or an annotation shows it.
+pub def summary_line(plan : Plan, outcome : Outcome, verdict : Verdict) : String
+  t = outcome.tally
+  correct = plan.latency_correction && plan.rate > 0.0
+  h = correct ? t.corrected : t.latency
+  parts = ["#{grouped(t.requests)} requests", "#{decimal(requests_per_second(outcome))} req/s",
+           "#{correct ? "corrected " : ""}p50 #{ms_text(h.percentile(50.0))}", "p99 #{ms_text(h.percentile(99.0))}",
+           "#{sprintf("%.2f", failure_percent(t))}% failed"]
+  "#{plan.title}: #{parts.join(" · ")}"
+end
+
+# A workflow command's message and its property values are escaped as GitHub
+# reads them (actions/toolkit `command.ts`): `%`, CR and LF always, and `:`
+# and `,` in a property.
+pub def command_data(text : String) : String
+  text.gsub("%", "%25").gsub("\r", "%0D").gsub("\n", "%0A")
+end
+
+pub def command_property(text : String) : String
+  command_data(text).gsub(":", "%3A").gsub(",", "%2C")
+end
+
+def command(kind : String, title : String, message : String) : String
+  "::#{kind} title=#{command_property(title)}::#{command_data(message)}\n"
+end
+
+# GitHub Actions' workflow commands for a run: an error for each gate
+# breached and each assertion past its tolerance, for an unreachable target,
+# a warning for a run cut short, and a notice with the run in a line. Written
+# to standard error, so a report on standard output stays clean.
+pub def to_annotations(plan : Plan, outcome : Outcome, verdict : Verdict) : String
+  t = outcome.tally
+  problem = run_problem(verdict)
+  String.build do |io|
+    unless problem.nil?
+      kind = verdict.reason == "target_unreachable" ? "error" : "warning"
+      sample = ""
+      t.fault_kinds.each { |category, f| sample = "#{category}: #{f.sample}" if sample.empty? }
+      detail = sample.empty? ? "" : " (#{sample})"
+      io << command(kind, "iyl: #{verdict.reason}", "#{plan.title}: #{problem}#{detail}")
+    end
+    verdict.gates.each do |g|
+      next if g.passed
+      io << command("error", "iyl: #{case_name(g)}", "#{plan.title}: #{gate_text(g)}")
+    end
+    plan.checks.list.each_with_index do |a, i|
+      c = t.checks[i]
+      share = c.evaluated > 0 ? c.failed.to_f * 100.0 / c.evaluated.to_f : 0.0
+      next unless share > plan.checks.max_fail_rate
+      io << command("error", "iyl: #{a.label}", "#{plan.title}: #{grouped(c.failed)} of #{grouped(c.evaluated)} answers broke it: #{c.sample}")
+    end
+    io << command("notice", "iyl", "#{summary_line(plan, outcome, verdict)} · #{verdict.reason}, exit #{verdict.exit_code}")
+  end
+end
