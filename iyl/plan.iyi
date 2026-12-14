@@ -8,7 +8,7 @@ import iyl/check::{Checks}
 import iyl/pacing::{Stage, asked_by}
 
 pub def version : String
-  "1.0.0"
+  "1.0.1"
 end
 
 # A URL ready to be sent: the request's bytes written once, at startup, so
