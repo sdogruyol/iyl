@@ -2,18 +2,23 @@ module test/support/target_server
 
 # A server to point iyl at while developing and in the end-to-end tests:
 #
-#   iyi run test/support/target_server.iyi -- 3000
+#   iyi run test/support/target_server.iyi -- 3000 [WORKERS]
+#
+# WORKERS 1 puts every connection on one thread, which is what gives /spin/MS
+# a capacity: 1000/MS requests a second, however many connections ask.
 #
 #   /                 "ok"
 #   /bytes/N          N bytes
 #   /chunked/N        N bytes in chunks of 1000
 #   /status/N         an answer with status N
 #   /slow/MS          "ok" after MS milliseconds
+#   /spin/MS          "ok" after the thread has been kept busy for MS milliseconds
 #   /redirect         302 to /
 #   /close            "bye", and the connection closed
 import std/socket::{IyiSocket}
 import std/http::{Server, Response, Request}
 import std/text
+import std/time::{Time}
 
 def number(path : String, prefix : String) : Int32
   path[prefix.bytesize, path.bytesize - prefix.bytesize].to_i? || 0
@@ -35,6 +40,11 @@ pub def answer(req : Request) : Response
     end
   elsif path.starts_with?("/status/")
     Response.new(number(path, "/status/"), "status")
+  elsif path.starts_with?("/spin/")
+    until_ns = Time.monotonic_nanoseconds + number(path, "/spin/").to_u64 * 1_000_000_u64
+    while Time.monotonic_nanoseconds < until_ns
+    end
+    Response.new(200, "ok")
   elsif path.starts_with?("/slow/")
     sleep(number(path, "/slow/"))
     Response.new(200, "ok")
@@ -52,4 +62,9 @@ end
 port = (Program.args[0]? || "3000").to_i
 listener = IyiSocket.listen("127.0.0.1", port)
 STDERR.puts "listening on http://127.0.0.1:#{listener.local_port}"
-Server.serve(listener) { |req| answer(req) }
+workers = (Program.args[1]? || "0").to_i
+if workers > 0
+  Server.serve(listener, workers: workers) { |req| answer(req) }
+else
+  Server.serve(listener) { |req| answer(req) }
+end
