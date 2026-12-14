@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 (2026-12-14)
+
+### Fixed
+
+- The GitHub Action no longer prints a notice on every run when it is pinned to a moving tag (`sdogruyol/iyl@v1`, the documented way to follow the latest 1.x). A branch or a commit SHA still gets one.
+
 ## 1.0.0 (2026-12-14)
 
 The first release.
