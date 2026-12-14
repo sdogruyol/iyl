@@ -7,3 +7,5 @@
 *.iyimod
 result.json
 baseline_e2e.json
+/dist/
+/image/
