@@ -27,6 +27,8 @@ if printf '%s' "$ref" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)
   exit 0
 fi
 
-if [ -n "$ref" ]; then
-  echo "iyl action: '$ref' is not an exact release tag, so the latest release is installed. Pin sdogruyol/iyl@vX.Y.Z for a reproducible run." >&2
+# v1 and v1.2 are how the action is meant to be followed: no notice. Anything
+# else (a branch, a SHA) is probably not meant to float, so it is said.
+if [ -n "$ref" ] && ! printf '%s' "$ref" | grep -Eq '^v?[0-9]+(\.[0-9]+)?$'; then
+  echo "iyl action: '$ref' is not a release tag, so the latest release is installed. Pin sdogruyol/iyl@vX.Y.Z for a reproducible run." >&2
 fi
