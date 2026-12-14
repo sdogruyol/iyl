@@ -125,3 +125,9 @@ test "an assertion that cannot be read, or a limit with none to limit, is refuse
   assert refusal(["http://h.test/", "--assert-body-contains", "x", "--max-assertion-fail-rate", "101"]).includes?("0 to 100")
   assert refusal(["http://h.test/", "--assert-body-contains", "x", "--assert-max-body", "0"]).includes?("at least 1")
 end
+
+test "the timeline's slice is a second unless asked, and not finer than 100ms" do
+  assert_eq 1_000_000_000_i64, plan(["http://h.test/"]).timeline_ns
+  assert_eq 250_000_000_i64, plan(["http://h.test/", "--timeline-interval", "250ms"]).timeline_ns
+  assert refusal(["http://h.test/", "--timeline-interval", "50ms"]).includes?("at least 100ms")
+end

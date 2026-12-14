@@ -306,7 +306,7 @@ end
 # worker, and the tally they all write.
 def work(plan : Plan, live : Live, index : Int32) : Tally
   urls = plan.targets.size
-  tally = Tally.new(urls > 1 && urls <= 1000 ? urls : 0, plan.checks.list.size)
+  tally = Tally.new(urls > 1 && urls <= 1000 ? urls : 0, plan.checks.list.size, live.start_ns, plan.timeline_ns)
   tls = tls_for(plan)
   dns = DnsCache.new
   mine = share_of(plan.connections, plan.workers, index)
@@ -438,7 +438,7 @@ pub def run(plan : Plan) : Outcome
     STDERR.print("\r\e[K")
     STDERR.flush
   end
-  total = Tally.new(tallies.empty? ? 0 : tallies[0].urls.size, plan.checks.list.size)
+  total = Tally.new(tallies.empty? ? 0 : tallies[0].urls.size, plan.checks.list.size, start, plan.timeline_ns)
   tallies.each { |t| total.merge(t) }
   # The measured window: until the last answer, or the deadline when the
   # run kept to it, or the moment a signal stopped it.
