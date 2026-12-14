@@ -59,7 +59,7 @@ def properties(plan : Plan, outcome : Outcome, verdict : Verdict) : String
            {"failure_rate_percent", sprintf("%.3f", failure_percent(t))},
            {"p50_ms", sprintf("%.3f", t.latency.percentile(50.0))},
            {"p99_ms", sprintf("%.3f", t.latency.percentile(99.0))}]
-  pairs << {"corrected_p99_ms", sprintf("%.3f", t.corrected.percentile(99.0))} if plan.rate > 0.0
+  pairs << {"corrected_p99_ms", sprintf("%.3f", t.corrected.percentile(99.0))} if plan.paced?
   pairs << {"exit_code", verdict.exit_code.to_s}
   pairs << {"reason", verdict.reason}
   pairs << {"iyl_version", version}
@@ -130,7 +130,7 @@ end
 # The run in one line, as a log or an annotation shows it.
 pub def summary_line(plan : Plan, outcome : Outcome, verdict : Verdict) : String
   t = outcome.tally
-  correct = plan.latency_correction && plan.rate > 0.0
+  correct = plan.latency_correction && plan.paced?
   h = correct ? t.corrected : t.latency
   parts = ["#{grouped(t.requests)} requests", "#{decimal(requests_per_second(outcome))} req/s",
            "#{correct ? "corrected " : ""}p50 #{ms_text(h.percentile(50.0))}", "p99 #{ms_text(h.percentile(99.0))}",

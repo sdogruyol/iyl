@@ -5,6 +5,7 @@ import std/base64::{Base64}
 import std/text
 import iyl/target::{Target}
 import iyl/check::{Checks}
+import iyl/pacing::{Stage, asked_by}
 
 pub def version : String
   "1.0.0"
@@ -36,8 +37,11 @@ pub class Gate
   # `global`, or the pattern a `--url-threshold` scoped it to.
   getter scope : String
   getter limit : Float64
+  # The stage of `--stages` it reads, counted from 1; 0 for a gate that is
+  # not a stage's.
+  getter stage : Int32
 
-  def initialize(@name : String, @scope : String, @limit : Float64)
+  def initialize(@name : String, @scope : String, @limit : Float64, @stage : Int32 = 0)
   end
 end
 
@@ -93,6 +97,10 @@ pub class Plan
   getter annotations : Bool | Nil
   # The `iyl.toml` it was configured by, if any.
   getter config_path : String | Nil
+  # `--stages`: the load as a list of stretches, each its own rate; empty for
+  # a run at one rate (or none), and then `rate` is the schedule.
+  getter stages : List(Stage)
+  getter stages_text : String | Nil
 
   def initialize(@targets : List(Prepared), @method : String, @body : String, @headers : List(Tuple(String, String)),
                  @connections : Int32, @workers : Int32, @requests : Int64, @duration_ns : Int64, @warmup_ns : Int64,
@@ -101,7 +109,25 @@ pub class Plan
                  @cacert : String | Nil, @random_path : Bool, @success : List(Tuple(Int32, Int32)), @success_text : String,
                  @format : String, @save_path : String | Nil, @progress : Bool, @color : Bool, @latency_correction : Bool,
                  @gates : List(Gate), @fail_on_error : Bool, @fail_on_transport_error : Bool, @fail_on_rate_miss : Bool,
-                 @baseline_path : String | Nil, @baseline_text : String | Nil, @max_regression : Float64, @checks : Checks, @timeline_ns : Int64, @junit_path : String | Nil, @annotations : Bool | Nil, @config_path : String | Nil)
+                 @baseline_path : String | Nil, @baseline_text : String | Nil, @max_regression : Float64, @checks : Checks, @timeline_ns : Int64, @junit_path : String | Nil, @annotations : Bool | Nil, @config_path : String | Nil, @stages : List(Stage), @stages_text : String | Nil)
+  end
+
+  # Whether the run follows a schedule, of one rate or of stages, so that
+  # each request has a moment it was due and its latency can be corrected.
+  def paced? : Bool
+    @rate > 0.0 || !@stages.empty?
+  end
+
+  def staged? : Bool
+    !@stages.empty?
+  end
+
+  # The rate the plan asked for over the first *window_ns* of the run: the
+  # rate itself, or for stages the requests due in that window over it.
+  def requested_rate(window_ns : Int64) : Float64
+    return @rate unless staged?
+    return 0.0 if window_ns <= 0
+    asked_by(@stages, window_ns) * 1_000_000_000.0 / window_ns.to_f
   end
 
   def success?(status : Int32) : Bool

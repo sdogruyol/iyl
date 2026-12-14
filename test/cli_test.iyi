@@ -140,3 +140,43 @@ test "JUnit and annotations are asked for, or left to where the run is" do
   assert_eq true, plan(["http://h.test/", "--annotations"]).annotations
   assert_eq false, plan(["http://h.test/", "--no-annotations"]).annotations
 end
+
+test "stages become the schedule: the run lasts as long as they do, and --rate gives way" do
+  p = plan(["http://h.test/", "--stages", "30s:100,1m:100-500,30s:0-100", "-q", "9"])
+  assert p.staged?
+  assert p.paced?
+  assert_eq 3, p.stages.size
+  assert_eq 120_000_000_000_i64, p.duration_ns
+  assert_eq 0.0, p.rate
+  assert_eq "30s:100,1m:100-500,30s:0-100", p.stages_text
+  assert_eq 0_i64, p.requests
+  assert !plan(["http://h.test/", "-q", "9"]).staged?
+  assert plan(["http://h.test/", "-q", "9"]).paced?
+  assert !plan(["http://h.test/"]).paced?
+end
+
+test "--duration shorter than the stages ends the run sooner, longer changes nothing" do
+  assert_eq 5_000_000_000_i64, plan(["http://h.test/", "--stages", "30s:100", "-d", "5s"]).duration_ns
+  assert_eq 30_000_000_000_i64, plan(["http://h.test/", "--stages", "30s:100", "-d", "1h"]).duration_ns
+  assert_eq 7_i64, plan(["http://h.test/", "--stages", "30s:100", "-n", "7"]).requests
+end
+
+test "a stage's gate is scoped to the stage, and refused where there is none" do
+  p = plan(["http://h.test/", "--stages", "10s:50,10s:100", "--stage-threshold", "2 max-p99 250ms", "--stage-threshold", "1 min-rps 40"])
+  assert_eq ["max-p99", "min-rps"], p.gates.map(&.name)
+  assert_eq [2, 1], p.gates.map(&.stage)
+  assert_eq ["stage 2", "stage 1"], p.gates.map(&.scope)
+  assert_eq 250.0, p.gates[0].limit
+  assert refusal(["http://h.test/", "--stage-threshold", "1 max-p99 1s"]).includes?("needs --stages")
+  assert refusal(["http://h.test/", "--stages", "10s:5", "--stage-threshold", "2 max-p99 1s"]).includes?("only 1 stages")
+  assert refusal(["http://h.test/", "--stages", "10s:5", "--stage-threshold", "0 max-p99 1s"]).includes?("numbered from 1")
+  assert refusal(["http://h.test/", "--stages", "10s:5", "--stage-threshold", "1 max-p99"]).includes?("STAGE METRIC VALUE")
+  assert refusal(["http://h.test/", "--stages", "10s:5", "--stage-threshold", "1 max-p7 1s"]).includes?("not one of")
+  assert refusal(["http://h.test/", "--stages", "10s:0"]).includes?("ends in a pause")
+end
+
+test "a URL pattern that reads like a stage is still a URL's gate" do
+  p = plan(["http://h.test/stage", "--stages", "10s:5", "--url-threshold", "stage max-p99 1s"])
+  assert_eq [0], p.gates.map(&.stage)
+  assert_eq ["stage"], p.gates.map(&.scope)
+end

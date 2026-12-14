@@ -46,10 +46,12 @@ def corrected?(json : Any) : Bool
   config = json["config"]?
   return false if config.nil?
   rate = config["rate"]?
+  stages = config["stages"]?
   correction = config["latency_correction"]?
-  return false if rate.nil? || rate.raw.nil? || correction.nil?
-  paced = json["corrected_latency_ms"]?
-  correction.as_bool? == true && !paced.nil? && !paced.raw.nil?
+  paced = (!rate.nil? && !rate.raw.nil?) || (!stages.nil? && !stages.raw.nil?)
+  return false if !paced || correction.nil?
+  section = json["corrected_latency_ms"]?
+  correction.as_bool? == true && !section.nil? && !section.raw.nil?
 end
 
 def title_of(json : Any) : String

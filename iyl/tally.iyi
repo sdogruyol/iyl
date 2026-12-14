@@ -2,6 +2,8 @@ module iyl/tally
 
 import iyl/histogram::{Histogram}
 import iyl/timeline::{Timeline}
+import iyl/pacing::{Stage, stage_at}
+import std/list::{List}
 
 # Responses of one status: how many, and how long they took.
 pub class StatusTally
@@ -154,8 +156,12 @@ pub class Tally
   getter checks : Array(CheckTally)
   # The requests again, by when they ended.
   getter timeline : Timeline
+  # Under `--stages`: each stage's requests, by the stage they were due in.
+  getter stage_tallies : Array(UrlTally)
+  @origin_ns : Int64
+  @stages : List(Stage)
 
-  def initialize(url_count : Int32, check_count : Int32, origin_ns : Int64, slice_ns : Int64)
+  def initialize(url_count : Int32, check_count : Int32, origin_ns : Int64, slice_ns : Int64, @stages : List(Stage))
     @requests = 0_i64
     @responses = 0_i64
     @ok = 0_i64
@@ -183,6 +189,9 @@ pub class Tally
     @checks = [] of CheckTally
     check_count.times { @checks << CheckTally.new }
     @timeline = Timeline.new(origin_ns, slice_ns)
+    @origin_ns = origin_ns
+    @stage_tallies = [] of UrlTally
+    @stages.size.times { @stage_tallies << UrlTally.new }
   end
 
   def ms(ns : Int64) : Float64
@@ -230,6 +239,7 @@ pub class Tally
     @ttfb.record(ms(first_byte_ns - start_ns))
     (@statuses[status] ||= StatusTally.new).add(service)
     @urls[url].response(ok, service, ms(end_ns - scheduled_ns)) unless @urls.empty?
+    @stage_tallies[stage_at(@stages, scheduled_ns - @origin_ns)].response(ok, service, ms(end_ns - scheduled_ns)) unless @stages.empty?
     @timeline.answer(end_ns, ok, service, ms(end_ns - scheduled_ns))
     span(start_ns, end_ns)
   end
@@ -246,11 +256,12 @@ pub class Tally
   end
 
   # A request that got no HTTP answer.
-  def fault(url : Int32, start_ns : Int64, end_ns : Int64, category : String, detail : String) : Nil
+  def fault(url : Int32, scheduled_ns : Int64, start_ns : Int64, end_ns : Int64, category : String, detail : String) : Nil
     @requests += 1
     @faults += 1
     (@fault_kinds[category] ||= FaultTally.new(detail)).add
     @urls[url].fault unless @urls.empty?
+    @stage_tallies[stage_at(@stages, scheduled_ns - @origin_ns)].fault unless @stages.empty?
     @timeline.fault(end_ns)
     span(start_ns, end_ns)
   end
@@ -291,5 +302,6 @@ pub class Tally
     @check_failed += other.check_failed
     other.checks.each_with_index { |c, i| @checks[i].merge(c) if i < @checks.size }
     @timeline.merge(other.timeline)
+    other.stage_tallies.each_with_index { |s, i| @stage_tallies[i].merge(s) if i < @stage_tallies.size }
   end
 end

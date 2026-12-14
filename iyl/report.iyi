@@ -8,7 +8,8 @@ import iyl/engine::{Outcome}
 import iyl/tally::{Tally, StatusTally, FaultTally, UrlTally}
 import iyl/timeline::{Slice}
 import iyl/histogram::{Histogram, Bin}
-import iyl/verdict::{Verdict, GateResult, Delta, requests_per_second, failure_percent}
+import iyl/verdict::{Verdict, GateResult, Delta, requests_per_second, requested_rate, failure_percent}
+import iyl/pacing::{describe}
 import iyl/duration::{format_duration}
 import iyl/wire::{fault_categories}
 
@@ -69,7 +70,7 @@ def mode(plan : Plan) : String
 end
 
 def correcting?(plan : Plan) : Bool
-  plan.latency_correction && plan.rate > 0.0
+  plan.latency_correction && plan.paced?
 end
 
 # ── JSON ───────────────────────────────────────────────────────────────────
@@ -99,6 +100,75 @@ def phase_object(json : Builder, h : Histogram) : Nil
   end
 end
 
+# One stage of `--stages` as the report tells it: what it asked for, and what
+# the requests that fell due in it came to.
+struct StageRow
+  getter number : Int32
+  getter start_s : Float64
+  getter length_s : Float64
+  getter rates : String
+  getter asked : Int64
+  getter tally : UrlTally
+  getter attained : Float64
+  getter correct : Bool
+
+  def initialize(@number : Int32, @start_s : Float64, @length_s : Float64, @rates : String, @asked : Int64, @tally : UrlTally, @attained : Float64, @correct : Bool)
+  end
+
+  def failed : Int64
+    @tally.failed + @tally.faults
+  end
+
+  def latency : Histogram
+    @correct ? @tally.corrected : @tally.latency
+  end
+end
+
+def stage_rows(plan : Plan, outcome : Outcome) : Array(StageRow)
+  rows = [] of StageRow
+  ran_ns = outcome.end_ns - outcome.start_ns
+  plan.stages.each_with_index do |stage, i|
+    tally = outcome.tally.stage_tallies[i]
+    window_ns = (ran_ns < stage.end_ns ? ran_ns : stage.end_ns) - stage.start_ns
+    seconds = window_ns > 0 ? window_ns.to_f / 1_000_000_000.0 : 0.0
+    rows << StageRow.new(i + 1, stage.start_ns.to_f / 1_000_000_000.0, stage.duration_ns.to_f / 1_000_000_000.0,
+      describe(stage), stage.count.round.to_i64, tally, seconds > 0.0 ? tally.requests.to_f / seconds : 0.0, correcting?(plan))
+  end
+  rows
+end
+
+def stages_json(json : Builder, plan : Plan, outcome : Outcome) : Nil
+  unless plan.staged?
+    json.field("stages", nil)
+    return
+  end
+  json.field("stages") do
+    json.array do
+      stage_rows(plan, outcome).each_with_index do |row, i|
+        stage = plan.stages[i]
+        u = row.tally
+        json.object do
+          json.field("stage", row.number)
+          json.field("start_seconds", round3(row.start_s))
+          json.field("length_seconds", round3(row.length_s))
+          json.field("rate_from", stage.from)
+          json.field("rate_to", stage.to)
+          json.field("requests_due", row.asked)
+          json.field("requests", u.requests)
+          json.field("attained_per_second", round3(row.attained))
+          json.field("failed", u.failed)
+          json.field("transport_errors", u.faults)
+          json.field("failure_rate_percent", round3(percent(row.failed, u.requests)))
+          json.field("p50_ms", round3(u.latency.percentile(50.0)))
+          json.field("p99_ms", round3(u.latency.percentile(99.0)))
+          json.field("corrected_p50_ms", round3(u.corrected.percentile(50.0)))
+          json.field("corrected_p99_ms", round3(u.corrected.percentile(99.0)))
+        end
+      end
+    end
+  end
+end
+
 # The run a slice at a time, empty slices included: a stall is a row of zeros.
 def timeline_object(json : Builder, plan : Plan, outcome : Outcome) : Nil
   tl = outcome.tally.timeline
@@ -120,7 +190,7 @@ def timeline_object(json : Builder, plan : Plan, outcome : Outcome) : Nil
               json.field("transport_errors", s.faults)
               s.answers > 0 ? json.field("p50_ms", round3(s.latency.percentile(50.0))) : json.field("p50_ms", nil)
               s.answers > 0 ? json.field("p99_ms", round3(s.latency.percentile(99.0))) : json.field("p99_ms", nil)
-              s.answers > 0 && plan.rate > 0.0 ? json.field("corrected_p99_ms", round3(s.corrected.percentile(99.0))) : json.field("corrected_p99_ms", nil)
+              s.answers > 0 && plan.paced? ? json.field("corrected_p99_ms", round3(s.corrected.percentile(99.0))) : json.field("corrected_p99_ms", nil)
             end
           end
         end
@@ -174,6 +244,7 @@ pub def to_json(plan : Plan, outcome : Outcome, verdict : Verdict) : String
           seconds_or_nil(json, "duration_seconds", plan.duration_ns)
           seconds_or_nil(json, "warmup_seconds", plan.warmup_ns)
           plan.rate > 0.0 ? json.field("rate", plan.rate) : json.field("rate", nil)
+          plan.stages_text.is_a?(String) ? json.field("stages", plan.stages_text) : json.field("stages", nil)
           json.field("method", plan.method)
           json.field("keepalive", plan.keepalive)
           json.field("follow_redirects", plan.follow_redirects)
@@ -201,10 +272,11 @@ pub def to_json(plan : Plan, outcome : Outcome, verdict : Verdict) : String
       end
       json.field("rate") do
         json.object do
-          if plan.rate > 0.0
-            json.field("requested_per_second", plan.rate)
+          if plan.paced?
+            asked = requested_rate(plan, outcome)
+            json.field("requested_per_second", round3(asked))
             json.field("attained_per_second", round3(rps))
-            json.field("attainment_percent", round3(rps * 100.0 / plan.rate))
+            asked > 0.0 ? json.field("attainment_percent", round3(rps * 100.0 / asked)) : json.field("attainment_percent", nil)
             json.field("scheduled_requests", outcome.scheduled)
             json.field("issued_requests", outcome.issued)
             json.field("skipped_requests", outcome.skipped)
@@ -309,6 +381,7 @@ pub def to_json(plan : Plan, outcome : Outcome, verdict : Verdict) : String
         json.field("assertions", nil)
       end
       timeline_object(json, plan, outcome)
+      stages_json(json, plan, outcome)
       if t.urls.empty?
         json.field("urls", nil)
       else
@@ -441,7 +514,11 @@ def shape(plan : Plan, outcome : Outcome) : String
   parts << "#{plan.connections} connection#{plan.connections == 1 ? "" : "s"} on #{outcome.workers} worker#{outcome.workers == 1 ? "" : "s"}"
   parts << format_duration(plan.duration_ns) if plan.duration_ns > 0
   parts << "#{grouped(plan.requests)} requests" if plan.requests > 0
-  parts << (plan.rate > 0.0 ? sprintf("%g req/s", plan.rate) : "unpaced")
+  if plan.staged?
+    parts << "#{plan.stages.size} stage#{plan.stages.size == 1 ? "" : "s"}"
+  else
+    parts << (plan.paced? ? sprintf("%g req/s", plan.rate) : "unpaced")
+  end
   parts << (plan.keepalive ? "keep-alive" : "no keep-alive")
   parts << "warmup #{format_duration(plan.warmup_ns)}" if plan.warmup_ns > 0
   parts.join(" · ")
@@ -500,7 +577,7 @@ def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
       s = i < tl.slices.size ? tl.slices[i] : Slice.new
       requests += s.requests
       if s.answers > 0
-        v = (plan.rate > 0.0 ? s.corrected : s.latency).percentile(99.0)
+        v = (plan.paced? ? s.corrected : s.latency).percentile(99.0)
         worst = v if v > worst
       end
     end
@@ -513,7 +590,7 @@ def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
   String.build do |io|
     io << p.bold("Timeline") << p.dim("  #{format_duration(tl.width_ns * group.to_i64)} a cell, #{cells} cells") << "\n"
     io << "  req/s " << p.cyan(sparkline(rates, gaps)) << "  " << p.dim("peak #{decimal(peak)}") << "\n"
-    io << "  p99   " << p.cyan(sparkline(tails, gaps)) << "  " << p.dim("worst #{ms_text(slowest)}#{plan.rate > 0.0 ? " (corrected)" : ""}") << "\n\n"
+    io << "  p99   " << p.cyan(sparkline(tails, gaps)) << "  " << p.dim("worst #{ms_text(slowest)}#{plan.paced? ? " (corrected)" : ""}") << "\n\n"
   end
 end
 
@@ -567,7 +644,7 @@ pub def to_text(plan : Plan, outcome : Outcome, verdict : Verdict) : String
     if t.responses > 0
       io << p.bold("Latency") << "     " << ["avg", "p50", "p90", "p95", "p99", "p99.9", "max"].map(&.rjust(9)).join("") << "\n"
       io << latency_row("service", t.latency) << "\n"
-      if plan.rate > 0.0
+      if plan.paced?
         io << latency_row("corrected", t.corrected) << "\n"
         io << latency_row("send delay", t.send_delay) << "\n"
       end
@@ -624,11 +701,26 @@ pub def to_text(plan : Plan, outcome : Outcome, verdict : Verdict) : String
 
     io << timeline_text(plan, outcome, p)
 
-    if plan.rate > 0.0
+    if plan.staged?
+      io << p.bold("Stages") << p.dim(correct ? "  (latency corrected)" : "") << "\n"
+      io << "  " << "#".rjust(3) << "  " << "length".rjust(7) << "  " << "rate".rjust(11) << "  " << "due".rjust(9) << "  " << "sent".rjust(9)
+      io << "  " << "req/s".rjust(9) << "  " << "failed".rjust(7) << "  " << "p50".rjust(9) << "  " << "p99".rjust(9) << "\n"
+      stage_rows(plan, outcome).each do |row|
+        failed_text = sprintf("%.2f%%", percent(row.failed, row.tally.requests)).rjust(7)
+        io << "  " << row.number.to_s.rjust(3) << "  " << format_duration((row.length_s * 1_000_000_000.0).round.to_i64).rjust(7)
+        io << "  " << row.rates.rjust(11) << "  " << grouped(row.asked).rjust(9) << "  " << grouped(row.tally.requests).rjust(9)
+        io << "  " << decimal(row.attained).rjust(9) << "  " << (row.failed > 0 ? p.red(failed_text) : failed_text)
+        io << "  " << ms_text(row.latency.percentile(50.0)).rjust(9) << "  " << ms_text(row.latency.percentile(99.0)).rjust(9) << "\n"
+      end
+      io << "\n"
+    end
+
+    if plan.paced?
       io << p.bold("Schedule") << "\n"
-      attained = rps * 100.0 / plan.rate
-      asked = plan.rate == plan.rate.round ? grouped(plan.rate.to_i64) : sprintf("%g", plan.rate)
-      line = "  requested #{asked}/s · attained #{decimal(rps)}/s (#{sprintf("%.1f%%", attained)})"
+      wanted = requested_rate(plan, outcome)
+      attained = wanted > 0.0 ? rps * 100.0 / wanted : 100.0
+      asked = wanted == wanted.round ? grouped(wanted.to_i64) : sprintf("%.1f", wanted)
+      line = "  requested #{plan.staged? ? "avg " : ""}#{asked}/s · attained #{decimal(rps)}/s (#{sprintf("%.1f%%", attained)})"
       io << (attained < 99.0 ? p.yellow(line) : line) << "\n"
       io << "  scheduled " << grouped(outcome.scheduled) << " · issued " << grouped(outcome.issued)
       skipped = outcome.skipped
@@ -694,7 +786,7 @@ pub def to_markdown(plan : Plan, outcome : Outcome, verdict : Verdict) : String
     io << " | " << grouped(t.failed) << " | " << grouped(t.faults) << " | " << sprintf("%.2fs", outcome.elapsed_s) << " |\n\n"
     io << "| Latency | avg | p50 | p90 | p95 | p99 | p99.9 | max |\n|---|---:|---:|---:|---:|---:|---:|---:|\n"
     rows = [{"service", t.latency}]
-    rows << {"corrected", t.corrected} if plan.rate > 0.0
+    rows << {"corrected", t.corrected} if plan.paced?
     rows.each do |row|
       h = row[1]
       cells = [h.avg, h.percentile(50.0), h.percentile(90.0), h.percentile(95.0), h.percentile(99.0), h.percentile(99.9), h.maximum]
@@ -714,6 +806,15 @@ pub def to_markdown(plan : Plan, outcome : Outcome, verdict : Verdict) : String
       fault_categories.each do |kind|
         f = t.fault_kinds[kind]?
         io << "| " << kind << " | " << grouped(f.count) << " |\n" if f.is_a?(FaultTally)
+      end
+      io << "\n"
+    end
+    if plan.staged?
+      io << "| Stage | Length | Rate | Due | Sent | req/s | Failed | p50 | p99 |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+      stage_rows(plan, outcome).each do |row|
+        io << "| " << row.number << " | " << format_duration((row.length_s * 1_000_000_000.0).round.to_i64) << " | " << row.rates << " | "
+        io << grouped(row.asked) << " | " << grouped(row.tally.requests) << " | " << decimal(row.attained) << " | "
+        io << sprintf("%.2f%%", percent(row.failed, row.tally.requests)) << " | " << ms_text(row.latency.percentile(50.0)) << " | " << ms_text(row.latency.percentile(99.0)) << " |\n"
       end
       io << "\n"
     end
