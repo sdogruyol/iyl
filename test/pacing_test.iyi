@@ -1,0 +1,124 @@
+module test/pacing_test
+
+import std/list::{List}
+import std/math::{Math}
+import iyl/pacing::{Stage, parse_stages, total_ns, total_slots, asked_by, due_at_ns, stage_at, describe}
+import iyl/fault::{ConfigError}
+
+SEC = 1_000_000_000_i64
+
+def stages(text : String) : List(Stage)
+  got = parse_stages(text)
+  raise "not stages: #{got.inspect}" unless got.is_a?(List(Stage))
+  got
+end
+
+def refusal(text : String) : String
+  got = parse_stages(text)
+  raise "not refused: #{text}" unless got.is_a?(ConfigError)
+  got.message
+end
+
+test "a held stage is the old fixed gap: request k is due at k over the rate" do
+  s = stages("10s:100")
+  assert_eq 0_i64, due_at_ns(s, 0_i64)
+  assert_eq 10_000_000_i64, due_at_ns(s, 1_i64)
+  assert_eq 5_i64 * SEC, due_at_ns(s, 500_i64)
+  assert_eq 9_990_000_000_i64, due_at_ns(s, 999_i64)
+  assert_eq -1_i64, due_at_ns(s, 1000_i64)
+  assert_eq 1000.0, total_slots(s)
+  assert_eq 10_i64 * SEC, total_ns(s)
+end
+
+test "a ramp up is due where the area under the line says: N(t) = 5t^2 for 0-100 over 10s" do
+  s = stages("10s:0-100")
+  assert_eq 0_i64, due_at_ns(s, 0_i64)
+  # N(t) = 5 t^2, so request 20 is due at sqrt(20 / 5) = 2 s, and 125 at 5 s.
+  assert_eq 2_i64 * SEC, due_at_ns(s, 20_i64)
+  assert_eq 5_i64 * SEC, due_at_ns(s, 125_i64)
+  assert_eq 500.0, total_slots(s)
+  assert_eq -1_i64, due_at_ns(s, 500_i64)
+  assert due_at_ns(s, 499_i64) < 10_i64 * SEC
+end
+
+test "a ramp down is due where N(t) = 100t - 5t^2 says" do
+  s = stages("10s:100-0")
+  # 100t - 5t^2 = 250 at t = 10 - sqrt(50).
+  expected = ((10.0 - Math.sqrt(50.0)) * 1_000_000_000.0).round.to_i64
+  assert_eq expected, due_at_ns(s, 250_i64)
+  assert_eq 500.0, total_slots(s)
+  assert due_at_ns(s, 499_i64) < 10_i64 * SEC
+  assert_eq -1_i64, due_at_ns(s, 500_i64)
+end
+
+test "a pause sends nothing and the stage after it starts on time" do
+  s = stages("5s:100,5s:0,5s:100")
+  assert_eq 1000.0, total_slots(s)
+  assert_eq 4_990_000_000_i64, due_at_ns(s, 499_i64)
+  assert_eq 10_i64 * SEC, due_at_ns(s, 500_i64)
+  assert_eq 10_010_000_000_i64, due_at_ns(s, 501_i64)
+  assert_eq 15_i64 * SEC, total_ns(s)
+end
+
+test "a schedule never goes back, whatever the stages, and ends at its last stage" do
+  s = stages("3s:10,4s:10-200,2s:0,5s:200-20,1s:50")
+  previous = -1_i64
+  count = total_slots(s).ceil.to_i64
+  k = 0_i64
+  while k < count
+    due = due_at_ns(s, k)
+    assert due >= previous, "request #{k} due at #{due} before #{previous}"
+    assert due < total_ns(s), "request #{k} past the end"
+    previous = due
+    k += 1
+  end
+  assert_eq -1_i64, due_at_ns(s, count)
+end
+
+test "the requests due by a moment and the moment a request is due agree" do
+  s = stages("3s:10,4s:10-200,2s:0,5s:200-20,1s:50")
+  [1_i64, 7_i64, 30_i64, 300_i64, 450_i64, 600_i64, 900_i64, 1000_i64, 1049_i64].each do |k|
+    due = due_at_ns(s, k)
+    # Request k is the (k+1)th: by its moment k requests are due and, a
+    # nanosecond later, no fewer.
+    assert_in_delta k.to_f, asked_by(s, due), 0.01
+  end
+  assert_eq 0.0, asked_by(s, 0_i64)
+  assert_in_delta total_slots(s), asked_by(s, total_ns(s) + 5_i64 * SEC), 0.0001
+  assert_in_delta 30.0, asked_by(s, 3_i64 * SEC), 0.0001
+end
+
+test "a moment of the run belongs to the stage it falls in, the last one past the end" do
+  s = stages("5s:100,5s:0,5s:100")
+  assert_eq 0, stage_at(s, 0_i64)
+  assert_eq 0, stage_at(s, 5_i64 * SEC - 1)
+  assert_eq 1, stage_at(s, 5_i64 * SEC)
+  assert_eq 2, stage_at(s, 12_i64 * SEC)
+  assert_eq 2, stage_at(s, 99_i64 * SEC)
+end
+
+test "stages are read from LENGTH:RATE, a ramp as FROM-TO, fractions allowed" do
+  s = stages(" 30s:100 , 1m:100-500, 1h30m:0.5 ,500ms:0-2.5")
+  assert_eq 4, s.size
+  assert_eq [30_i64 * SEC, 60_i64 * SEC, 5400_i64 * SEC, 500_000_000_i64], s.map(&.duration_ns)
+  assert_eq [100.0, 100.0, 0.5, 0.0], s.map(&.from)
+  assert_eq [100.0, 500.0, 0.5, 2.5], s.map(&.to)
+  assert_eq [0_i64, 30_i64 * SEC, 90_i64 * SEC, 5490_i64 * SEC], s.map(&.start_ns)
+  assert_eq ["100/s", "100-500/s", "0.5/s", "0-2.5/s"], s.map { |x| describe(x) }
+end
+
+test "a stage that cannot be read is refused with what to write" do
+  assert refusal("").includes?("names no stage")
+  assert refusal("30s").includes?("LENGTH:RATE")
+  assert refusal("30s:").includes?("not a rate")
+  assert refusal("30s:fast").includes?("not a rate")
+  assert refusal("30s:1-2-3").includes?("not a rate")
+  assert refusal("30s:-5").includes?("not a rate")
+  assert refusal("0s:100").includes?("longer than 0")
+  assert refusal("abc:100").includes?("duration")
+  assert refusal("30s:0").includes?("ends in a pause")
+  assert refusal("30s:100,10s:0").includes?("ends in a pause")
+  assert refusal("30s:0,0s:5").includes?("longer than 0")
+  assert stages("10s:0,10s:0-5").size == 2
+  assert stages("10s:5-0").size == 1
+end

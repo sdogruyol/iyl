@@ -61,6 +61,12 @@ pub class Verdict
   end
 end
 
+# The rate the plan asked for over the window the run measured: its one
+# rate, or what its stages made due in that time.
+pub def requested_rate(plan : Plan, outcome : Outcome) : Float64
+  plan.requested_rate(outcome.end_ns - outcome.start_ns)
+end
+
 pub def requests_per_second(outcome : Outcome) : Float64
   s = outcome.elapsed_s
   s > 0.0 ? outcome.tally.requests.to_f / s : 0.0
@@ -94,7 +100,7 @@ end
 
 def evaluate(gate : Gate, plan : Plan, outcome : Outcome) : GateResult
   t = outcome.tally
-  correct = plan.latency_correction && plan.rate > 0.0
+  correct = plan.latency_correction && plan.paced?
   if gate.scope == "global"
     case gate.name
     when "min-rps"
@@ -106,14 +112,27 @@ def evaluate(gate : Gate, plan : Plan, outcome : Outcome) : GateResult
       return GateResult.new(gate.name, gate.scope, metric[0], "<=", gate.limit, metric[1])
     end
   end
+  # A stage's gate reads the requests that fell due in that stage, over the
+  # time the run spent in it.
+  if gate.stage > 0
+    stage = plan.stages[gate.stage - 1]
+    ran_ns = outcome.end_ns - outcome.start_ns
+    ran_ns = stage.end_ns if ran_ns > stage.end_ns
+    seconds = (ran_ns - stage.start_ns).to_f / 1_000_000_000.0
+    return scoped_result(gate, t.stage_tallies[gate.stage - 1], seconds, correct)
+  end
   # A scoped gate reads every URL whose text holds its pattern, as one.
   joined = UrlTally.new
   plan.targets.each do |p|
     joined.merge(t.urls[p.index]) if p.target.url.includes?(gate.scope) && p.index < t.urls.size
   end
+  scoped_result(gate, joined, outcome.elapsed_s, correct)
+end
+
+# A gate over part of a run: the requests of *joined*, which took *seconds*.
+def scoped_result(gate : Gate, joined : UrlTally, s : Float64, correct : Bool) : GateResult
   case gate.name
   when "min-rps"
-    s = outcome.elapsed_s
     GateResult.new(gate.name, gate.scope, "requests_per_second", ">=", gate.limit, s > 0.0 ? joined.requests.to_f / s : 0.0)
   when "max-fail-rate"
     share = joined.requests > 0 ? (joined.failed + joined.faults).to_f * 100.0 / joined.requests.to_f : 0.0
@@ -158,7 +177,7 @@ end
 
 def run_measures(plan : Plan, outcome : Outcome) : Measures
   t = outcome.tally
-  correct = plan.latency_correction && plan.rate > 0.0
+  correct = plan.latency_correction && plan.paced?
   h = correct ? t.corrected : t.latency
   prefix = correct ? "corrected_" : ""
   [{prefix + "avg", h.avg}, {prefix + "p50", h.percentile(50.0)}, {prefix + "p90", h.percentile(90.0)},
@@ -210,8 +229,9 @@ pub def judge(plan : Plan, outcome : Outcome) : Verdict
   if plan.fail_on_transport_error
     results << GateResult.new("fail-on-transport-error", "global", "transport_errors", "<=", 0.0, t.faults.to_f)
   end
-  if plan.fail_on_rate_miss && plan.rate > 0.0
-    attained = requests_per_second(outcome) * 100.0 / plan.rate
+  if plan.fail_on_rate_miss && plan.paced?
+    asked = requested_rate(plan, outcome)
+    attained = asked > 0.0 ? requests_per_second(outcome) * 100.0 / asked : 100.0
     results << GateResult.new("fail-on-rate-miss", "global", "attainment_percent", ">=", 99.0, attained)
   end
   deltas = [] of Delta
@@ -219,7 +239,7 @@ pub def judge(plan : Plan, outcome : Outcome) : Verdict
   if text.is_a?(String)
     json = JSON.parse?(text)
     unless json.nil?
-      correct = plan.latency_correction && plan.rate > 0.0
+      correct = plan.latency_correction && plan.paced?
       deltas = deltas_between(report_measures(json, correct), run_measures(plan, outcome))
       regression_gates(deltas, plan.max_regression).each { |g| results << g }
     end

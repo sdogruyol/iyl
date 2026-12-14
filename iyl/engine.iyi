@@ -8,6 +8,7 @@ import std/signal::{Signal}
 import std/format::{sprintf}
 import std/text
 import iyl/plan::{Plan, Prepared, request_target, request_tail}
+import iyl/pacing::{due_at_ns, asked_by}
 import iyl/target::{Target, resolve_location}
 import iyl/fault::{ConfigError}
 import iyl/tally::{Tally}
@@ -26,16 +27,28 @@ pub class Live
   getter start_ns : Int64
   # When a timed run stops sending; 0 for a run bounded by requests alone.
   getter deadline_ns : Int64
-  # The gap between scheduled requests; 0 when unpaced.
+  # The gap between scheduled requests; 0 when unpaced or under stages.
   getter interval_ns : Int64
   getter done = Atomic(Int64).new(0_i64)
   getter failures = Atomic(Int64).new(0_i64)
   getter claimed = Atomic(Int64).new(0_i64)
   getter cursor = Atomic(Int64).new(0_i64)
+  # The next slot of the schedule to hand out: its index, counted from 0.
   getter next_slot = Atomic(Int64).new(0_i64)
   getter stop = Atomic(Int32).new(0)
 
-  def initialize(@start_ns : Int64, @deadline_ns : Int64, @interval_ns : Int64)
+  def initialize(@start_ns : Int64, @deadline_ns : Int64, @interval_ns : Int64, @plan : Plan)
+  end
+
+  def paced? : Bool
+    @interval_ns > 0 || @plan.staged?
+  end
+
+  # When slot *k* is due, from the start of the measured run; -1 once the
+  # schedule has no slot k. At one rate that is k gaps, as it always was.
+  def slot_offset_ns(k : Int64) : Int64
+    return @interval_ns * k unless @plan.staged?
+    due_at_ns(@plan.stages, k)
   end
 
   def stopped? : Bool
@@ -130,8 +143,9 @@ class Agent
       if measure && @plan.requests > 0
         return if @live.claimed.add(1_i64) >= @plan.requests
       end
-      if measure && @live.interval_ns > 0
-        offset = @live.next_slot.add(@live.interval_ns)
+      if measure && @live.paced?
+        offset = @live.slot_offset_ns(@live.next_slot.add(1_i64))
+        return if offset < 0
         scheduled = @live.start_ns + offset
         return if until_ns > 0 && scheduled >= until_ns
         return unless wait_until(scheduled)
@@ -221,7 +235,7 @@ class Agent
         return false
       end
       if conn.is_a?(Fault)
-        record_fault(prepared, start, conn, measure)
+        record_fault(prepared, scheduled, start, conn, measure)
         return true
       end
       answer = exchange(conn, request, head_request, @plan.follow_redirects, limits, measure ? @sink : nil)
@@ -238,7 +252,7 @@ class Agent
           retried = true
           next
         end
-        record_fault(prepared, start, answer, measure)
+        record_fault(prepared, scheduled, start, answer, measure)
         return true
       end
       drop(target) unless answer.keep_alive && @plan.keepalive
@@ -282,9 +296,9 @@ class Agent
     end
   end
 
-  def record_fault(prepared : Prepared, start : Int64, fault : Fault, measure : Bool) : Nil
+  def record_fault(prepared : Prepared, scheduled : Int64, start : Int64, fault : Fault, measure : Bool) : Nil
     return unless measure
-    @tally.fault(prepared.index, start, now_ns, fault.category, fault.detail)
+    @tally.fault(prepared.index, scheduled, start, now_ns, fault.category, fault.detail)
     @live.done.add(1_i64)
     @live.failures.add(1_i64)
   end
@@ -306,7 +320,7 @@ end
 # worker, and the tally they all write.
 def work(plan : Plan, live : Live, index : Int32) : Tally
   urls = plan.targets.size
-  tally = Tally.new(urls > 1 && urls <= 1000 ? urls : 0, plan.checks.list.size, live.start_ns, plan.timeline_ns)
+  tally = Tally.new(urls > 1 && urls <= 1000 ? urls : 0, plan.checks.list.size, live.start_ns, plan.timeline_ns, plan.stages)
   tls = tls_for(plan)
   dns = DnsCache.new
   mine = share_of(plan.connections, plan.workers, index)
@@ -366,7 +380,7 @@ pub def run(plan : Plan) : Outcome
   begin_ns = now_ns
   start = begin_ns + plan.warmup_ns
   deadline = plan.duration_ns > 0 ? start + plan.duration_ns : 0_i64
-  live = Live.new(start, deadline, interval)
+  live = Live.new(start, deadline, interval, plan)
   ctl = Control.new
   tallies = [] of Tally
   # The run, the ticker and the signal watcher share `ctl` and the console,
@@ -438,7 +452,7 @@ pub def run(plan : Plan) : Outcome
     STDERR.print("\r\e[K")
     STDERR.flush
   end
-  total = Tally.new(tallies.empty? ? 0 : tallies[0].urls.size, plan.checks.list.size, start, plan.timeline_ns)
+  total = Tally.new(tallies.empty? ? 0 : tallies[0].urls.size, plan.checks.list.size, start, plan.timeline_ns, plan.stages)
   tallies.each { |t| total.merge(t) }
   # The measured window: until the last answer, or the deadline when the
   # run kept to it, or the moment a signal stopped it.
@@ -452,9 +466,16 @@ pub def run(plan : Plan) : Outcome
   finish = start + 1 if finish <= start
   # The slots that fell due inside the window, at most the request count.
   scheduled = 0_i64
-  if interval > 0
+  if interval > 0 || plan.staged?
     window = (deadline > 0 && finish > deadline ? deadline : finish) - start
-    scheduled = (window + interval - 1) // interval
+    if plan.staged?
+      # The requests the stages made due in the window: each whole one, and a
+      # sliver past a whole one that arithmetic leaves is not another.
+      scheduled = (asked_by(plan.stages, window) - 1.0e-6).ceil.to_i64
+      scheduled = 0_i64 if scheduled < 0
+    else
+      scheduled = (window + interval - 1) // interval
+    end
     scheduled = plan.requests if plan.requests > 0 && scheduled > plan.requests
   end
   Outcome.new(total, start, finish, ctl.signal, scheduled, total.slots, plan.workers)

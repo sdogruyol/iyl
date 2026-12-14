@@ -12,6 +12,12 @@ def report(p50 : Float64, p99 : Float64, rps : Float64, corrected_p99 : Float64 
   %({"schema_version":1,"title":"http://t/","config":{"rate":#{rate},"latency_correction":true},"summary":{"requests_per_second":#{rps},"failure_rate_percent":0.0},"latency_ms":#{latency},"corrected_latency_ms":#{corrected}})
 end
 
+# The same, written by a run under --stages: no `rate`, but a `stages` string.
+def staged_report(p99 : Float64, corrected_p99 : Float64) : String
+  corrected = %({"avg":1.0,"p50":1.0,"p90":#{corrected_p99},"p99":#{corrected_p99}})
+  %({"schema_version":1,"title":"http://t/","config":{"rate":null,"stages":"10s:100","latency_correction":true},"summary":{"requests_per_second":100.0,"failure_rate_percent":0.0},"latency_ms":{"avg":1.0,"p50":1.0,"p90":#{p99},"p99":#{p99}},"corrected_latency_ms":#{corrected}})
+end
+
 def compare(before : String, after : String, extra : Array(String) = [] of String) : Int32
   File.write("compare_before.json", before)
   File.write("compare_after.json", after)
@@ -45,6 +51,12 @@ test "latency is read corrected only when both runs were paced" do
   assert_eq 0, compare(paced_before, report(1.0, 5.0, 100.0))
   # With one run unpaced they are held to service time, which regressed.
   assert_eq 1, compare(paced_before, report(1.0, 50.0, 100.0))
+end
+
+test "runs paced by stages are read corrected, like runs at a rate" do
+  # Same service p99, ten times the corrected one.
+  assert_eq 1, compare(staged_report(5.0, 5.0), staged_report(5.0, 50.0))
+  assert_eq 0, compare(staged_report(5.0, 5.0), staged_report(5.0, 5.0))
 end
 
 test "a file that is missing or no report, or the wrong arguments, is a usage error" do

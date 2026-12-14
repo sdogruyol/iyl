@@ -226,6 +226,19 @@ def collect(table : Hash(String, Any), where : String, layer : Layer, top : Bool
       layer.args << (value.as_bool ? "on" : "off")
       next
     end
+    # Stages may be written as a list, one stage to a string, instead of as
+    # the one comma-separated string the flag takes.
+    if key == "stages" && value.as_a?
+      pieces = [] of String
+      value.as_a.each do |item|
+        text = scalar(item, where, key) { |name| env.call(name) }
+        return text if text.is_a?(ConfigError)
+        pieces << text
+      end
+      layer.args << flag
+      layer.args << pieces.join(",")
+      next
+    end
     if REPEATED.includes?(flag)
       items = value.as_a? || [value]
       items.each do |item|

@@ -10,6 +10,7 @@ import std/x509::{Certificate, X509Error}
 import std/json::{JSON}
 import iyl/fault::{ConfigError}
 import iyl/settings::{Settings}
+import iyl/pacing::{parse_stages, total_ns, Stage}
 import iyl/check::{Checks, Assertion, body_assertion, parse_json_assertion}
 import iyl/duration::{parse_duration}
 import iyl/target::{Target, parse_target}
@@ -45,7 +46,7 @@ pub def valued : Array(String)
    "--max-p50", "--max-p75", "--max-p90", "--max-p95", "--max-p99", "--max-p999",
    "--max-avg", "--max-latency", "--min-rps", "--max-fail-rate",
    "--assert-body-contains", "--assert-body-not-contains", "--assert-json", "--assert-max-body",
-   "--max-assertion-fail-rate", "--timeline-interval", "--junit", "--config", "--profile"]
+   "--max-assertion-fail-rate", "--timeline-interval", "--junit", "--config", "--profile", "--stages", "--stage-threshold"]
 end
 
 # Flags that stand alone.
@@ -202,6 +203,8 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   assert_option : String | Nil = nil
   timeline_ns = 1_000_000_000_i64
   junit_path = nil
+  stages_text = nil
+  stage_gates = [] of Tuple(String, String, String)
   annotations : Bool | Nil = nil
 
   i = 0
@@ -359,6 +362,14 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     when "--timeline-interval"
       timeline_ns = parse_duration(v, flag)!
       return ConfigError.new("#{flag} must be at least 100ms") if timeline_ns < 100_000_000_i64
+    when "--stages" then stages_text = v
+    when "--stage-threshold"
+      words = v.split
+      return ConfigError.new("#{flag} '#{v}' must be 'STAGE METRIC VALUE', like '2 max-p99 250ms'") unless words.size == 3
+      metric = words[1]
+      return ConfigError.new("#{flag} '#{v}': #{metric} is not one of #{gate_names.join(", ")}") unless gate_names.includes?(metric)
+      return ConfigError.new("#{flag} '#{v}': a stage is numbered from 1") unless words[0].to_i?.is_a?(Int32) && words[0].to_i >= 1
+      stage_gates << {words[0], metric, words[2]}
     when "--config", "--profile"
       # Read before the command line, by iyl/config, which chose the file.
       nil
@@ -389,7 +400,17 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   end
   return ConfigError.new("no URL to load: give one or more, or --urls-file. See iyl --help.") if urls.empty?
   return ConfigError.new("give the body once: -b, --body-file and --body-stdin each set it") if body_sources > 1
+  stages = List.new([] of Stage)
+  if text = stages_text
+    stages = parse_stages(text)!
+    # The stages are the schedule, and the run lasts as long as they do; a
+    # --duration shorter than that, or --requests, ends it sooner.
+    rate = 0.0
+    run = total_ns(stages)
+    duration_ns = run if duration_ns == 0 || duration_ns > run
+  end
   duration_ns = 10_000_000_000_i64 if requests == 0 && duration_ns == 0
+  return ConfigError.new("--stage-threshold needs --stages") if !stage_gates.empty? && stages.empty?
   return ConfigError.new("--warmup cannot be negative") if warmup_ns < 0
   success = parse_statuses(success_text)!
   if (option = assert_option) && assertions.empty?
@@ -454,6 +475,13 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     end
     gates << Gate.new(gate[1], gate[0], gate_limit(gate[1], gate[2], "--url-threshold")!)
   end
+  stage_gates.each do |gate|
+    number = gate[0].to_i
+    if number > stages.size
+      return ConfigError.new("--stage-threshold '#{gate[0]} #{gate[1]} #{gate[2]}': there are only #{stages.size} stages")
+    end
+    gates << Gate.new(gate[1], "stage #{number}", gate_limit(gate[1], gate[2], "--stage-threshold")!, number)
+  end
   return ConfigError.new("--url-threshold needs per-URL results, which runs of more than 1000 URLs do not keep") if !url_gates.empty? && prepared.size > 1000
 
   connections = requests.to_i32 if requests > 0 && requests < connections.to_i64
@@ -465,7 +493,7 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     success, success_text, format, save_path, progress, color && format == "text", correction, List.new(gates),
     fail_on_error, fail_on_transport, fail_on_rate_miss, baseline_path, baseline_text, max_regression,
     Checks.new(List.new(assertions), assert_max_body, assert_fail_rate), timeline_ns, junit_path, annotations,
-    settings.is_a?(Settings) ? settings.path : nil)
+    settings.is_a?(Settings) ? settings.path : nil, stages, stages_text)
 end
 
 pub def usage : String
@@ -483,6 +511,10 @@ pub def usage : String
     -w, --workers N             threads driving them (default: cores, at most N connections)
     -q, --rate R                requests a second across all connections, fractions allowed;
                                 each request is then also timed from its scheduled slot
+        --stages SPEC           a load that changes: LENGTH:RATE stages, comma separated, a
+                                ramp as FROM-TO: 30s:100,1m:100-500,30s:0-100 (a rate of 0 is a
+                                pause). Replaces --rate; the run lasts as long as the stages,
+                                or --duration if shorter; paced like --rate
         --warmup TIME           load without measuring first; its connections stay open
         --timeout TIME          bound on each connect, read and write (default 10s, 0 for none)
         --request-timeout TIME  bound on a whole request, body included
@@ -542,6 +574,8 @@ pub def usage : String
         --url-threshold 'PATTERN METRIC VALUE'
                                 a gate for the URLs containing PATTERN, repeatable;
                                 METRIC: #{gate_names.join(" ")}
+        --stage-threshold 'N METRIC VALUE'
+                                the same for the requests due in stage N (from 1) of --stages
         --latency-correction on|off
                                 gate latency measured from the schedule (default on)
         --baseline PATH         compare with an earlier JSON report

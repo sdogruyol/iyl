@@ -259,6 +259,62 @@ group do |g|
       assert_eq 1, texts.count { |t| t == "failed_requests 4.00 <= 0.00" }
     end
 
+    # Every slot of the schedule is sent however late, and counted in the stage
+    # it was due in, so these counts hold on a machine of any speed.
+    test "stages send exactly the requests they asked for, each counted in its own stage" do
+      plan, outcome, verdict = load(["#{base}/ok", "--stages", "600ms:50,600ms:50-150,400ms:0,600ms:60", "-c", "4", "--timeline-interval", "200ms"])
+      t = outcome.tally
+      assert_eq [30_i64, 60_i64, 0_i64, 36_i64], t.stage_tallies.map(&.requests)
+      assert_eq 126_i64, t.requests
+      assert_eq 126_i64, outcome.scheduled
+      assert_eq 0_i64, outcome.skipped
+      assert_eq 0, verdict.exit_code
+      # The pause is 1.2 s to 1.6 s: the slice of 1.4 s to 1.6 s is wholly in it,
+      # so no answer ends there.
+      assert_eq 0_i64, t.timeline.slices[7].requests
+      assert t.timeline.slices[5].requests > 0
+      report = JSON.parse(to_json(plan, outcome, verdict))
+      listed = report["stages"].as_a
+      assert_eq [30_i64, 60_i64, 0_i64, 36_i64], listed.map { |x| x["requests"].as_i64 }
+      assert_eq [30_i64, 60_i64, 0_i64, 36_i64], listed.map { |x| x["requests_due"].as_i64 }
+      assert_eq [50.0, 50.0, 0.0, 60.0], listed.map { |x| x["rate_from"].as_f }
+      assert_eq [50.0, 150.0, 0.0, 60.0], listed.map { |x| x["rate_to"].as_f }
+      assert_eq "600ms:50,600ms:50-150,400ms:0,600ms:60", report["config"]["stages"].as_s
+      assert_eq 126_i64, report["rate"]["scheduled_requests"].as_i64
+      # What the stages asked for over the window, against what was sent: all of
+      # it. The window ends at the last answer, a moment after its request was
+      # due, so one request in 126 is counted as sent and not yet fully due.
+      assert report["rate"]["requested_per_second"].as_f > 40.0
+      assert_in_delta 100.0, report["rate"]["attainment_percent"].as_f, 2.0
+      assert report["config"]["rate"].raw.nil?
+      assert report["corrected_latency_ms"]["p99"].as_f > 0.0
+      text = to_text(plan, outcome, verdict)
+      assert text.includes?("Stages")
+      assert text.includes?("50-150/s")
+      assert to_markdown(plan, outcome, verdict).includes?("| Stage | Length | Rate |")
+    end
+
+    test "a stage's gate reads its own stage: a stall in the first does not breach the last" do
+      seen.hiccups = 0
+      _, outcome, verdict = load(["#{base}/hiccup", "--stages", "600ms:50,300ms:0,600ms:50", "-c", "8",
+                                  "--stage-threshold", "1 max-p99 100ms", "--stage-threshold", "3 max-p99 100ms",
+                                  "--stage-threshold", "3 min-rps 40"])
+      assert outcome.tally.stage_tallies[0].corrected.maximum > 300.0
+      assert outcome.tally.stage_tallies[2].corrected.maximum < 100.0
+      assert_eq 1, verdict.exit_code
+      assert_eq ["stage 1"], verdict.breached.map(&.scope)
+      assert_eq ["stage 1", "stage 3", "stage 3"], verdict.gates.map(&.scope)
+      # 30 requests due in the 600 ms of stage 3: 50 a second, not the run's 30 over 1.5 s.
+      assert_in_delta 50.0, verdict.gates[2].actual, 5.0
+    end
+
+    test "a stage's attainment gate and the unpaced default both read what was asked, not a rate" do
+      _, outcome, verdict = load(["#{base}/ok", "--stages", "500ms:40,500ms:40-80", "-c", "2", "--fail-on-rate-miss"])
+      assert_eq 0_i64, outcome.skipped
+      assert verdict.gates.any? { |g| g.name == "fail-on-rate-miss" }
+      assert_in_delta 60.0, outcome.tally.requests.to_f / outcome.elapsed_s, 15.0
+    end
+
     test "a request past its deadline is a request_timeout" do
       _, outcome, verdict = load(["#{base}/slow/400", "-n", "2", "-c", "1", "--request-timeout", "100ms"])
       assert_eq ["request_timeout"], outcome.tally.fault_kinds.keys

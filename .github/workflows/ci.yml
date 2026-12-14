@@ -101,3 +101,19 @@ jobs:
           status=0
           ../bin/iyl --no-config -o quiet || status=$?
           test "$status" = 2
+
+      - name: Stages
+        shell: bash
+        run: |
+          bin/iyl http://127.0.0.1:3000/ --stages "500ms:50,500ms:50-100,300ms:0,500ms:60" -c 4 \
+            --no-progress --no-annotations --stage-threshold "1 max-p99 5s" --json > staged.json
+          grep -q '"stages": \[' staged.json
+          grep -q '"requests_due": 25' staged.json
+          # A stage's gate breaches the build: exit 1.
+          status=0
+          bin/iyl http://127.0.0.1:3000/ --stages "300ms:50,300ms:50" -c 2 --no-progress --no-annotations \
+            --stage-threshold "2 max-p99 1us" -o quiet || status=$?
+          test "$status" = 1
+          status=0
+          bin/iyl http://127.0.0.1:3000/ --stages "300ms:0" -o quiet || status=$?
+          test "$status" = 2
