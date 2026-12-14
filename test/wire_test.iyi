@@ -2,13 +2,14 @@ module test/wire_test
 
 import std/socket::{IyiSocket}
 import std/http::{Server, Response, Request}
-import iyl/wire::{Conn, Answer, Fault, Limits, DnsCache, Setup, open, exchange}
+import iyl/wire::{Conn, Answer, Fault, Limits, DnsCache, Setup, BodySink, open, exchange}
 import iyl/target::{Target, parse_target}
 
 def handle(req : Request) : Response
   case req.path
   when "/fixed"   then Response.new(200, "x" * 40000)
   when "/chunked" then Response.stream(200) { |w| 5.times { w.write("y" * 1000) } }
+  when "/words"   then Response.new(200, "hello world")
   when "/empty"   then Response.new(204, "")
   when "/moved"   then Response.new(302, "", {"Location" => "/fixed"})
   when "/bye"     then Response.new(200, "bye", {"Connection" => "close"})
@@ -62,6 +63,42 @@ group do |g|
       assert_eq 200, a.status
       assert_eq 5000_i64, a.body_bytes
       assert_eq 2, conn.served
+    end
+
+    test "a sink keeps a body across buffer fills, and the count is unchanged" do
+      sink = BodySink.new(50000)
+      a = exchange(conn, get("/fixed", port), false, false, limits, sink).or_panic
+      assert_eq 40000_i64, a.body_bytes
+      assert_eq "x" * 40000, sink.text
+      assert !sink.truncated
+    end
+
+    test "a sink keeps the start of a body past its limit and says so" do
+      sink = BodySink.new(100)
+      a = exchange(conn, get("/fixed", port), false, false, limits, sink).or_panic
+      assert_eq 40000_i64, a.body_bytes
+      assert_eq "x" * 100, sink.text
+      assert sink.truncated
+      b = exchange(conn, get("/words", port), false, false, limits, sink).or_panic
+      assert_eq 11_i64, b.body_bytes
+      assert_eq "hello world", sink.text
+      assert !sink.truncated
+    end
+
+    test "a sink joins the chunks of a chunked body" do
+      sink = BodySink.new(10000)
+      exchange(conn, get("/chunked", port), false, false, limits, sink).or_panic
+      assert_eq "y" * 5000, sink.text
+    end
+
+    test "a sink is empty after a HEAD and after a 204" do
+      sink = BodySink.new(100)
+      exchange(conn, get("/words", port), false, false, limits, sink).or_panic
+      exchange(conn, get("/words", port, "HEAD"), true, false, limits, sink).or_panic
+      assert_eq "", sink.text
+      exchange(conn, get("/words", port), false, false, limits, sink).or_panic
+      exchange(conn, get("/empty", port), false, false, limits, sink).or_panic
+      assert_eq "", sink.text
     end
 
     test "HEAD and 204 carry no body" do

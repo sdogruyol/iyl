@@ -168,6 +168,11 @@ pub class Conn
     @served += 1
   end
 
+  # Copies the first *n* held bytes into *sink*, which keeps what it has room for.
+  def pour(sink : BodySink, n : Int32) : Nil
+    sink.add(@buf + @head.to_i64, n)
+  end
+
   # What opening this connection cost, once: the first request on it is the
   # one that paid for it.
   def take_setup : Setup | Nil
@@ -239,6 +244,57 @@ pub class Conn
     end
     @tail += n
     n
+  end
+end
+
+# The start of the body an answer carried, kept for the assertions that
+# read it: up to *limit* bytes, the rest counted past and dropped. One per
+# connection's agent, reused answer after answer.
+pub class BodySink
+  getter limit : Int32
+  # Whether the body was longer than *limit*.
+  getter truncated : Bool
+  @buf : Pointer(UInt8)
+  @cap : Int32
+  @size : Int32
+
+  def initialize(@limit : Int32)
+    @cap = @limit < 4096 ? @limit : 4096
+    @buf = Pointer(UInt8).malloc(@cap.to_u64)
+    @size = 0
+    @truncated = false
+  end
+
+  def reset : Nil
+    @size = 0
+    @truncated = false
+  end
+
+  def add(from : Pointer(UInt8), n : Int32) : Nil
+    room = @limit - @size
+    take = n < room ? n : room
+    @truncated = true if take < n
+    return if take <= 0
+    grow(@size + take) if @size + take > @cap
+    (@buf + @size.to_i64).copy_from(from, take)
+    @size += take
+  end
+
+  private def grow(need : Int32) : Nil
+    cap = @cap
+    while cap < need
+      cap = cap > @limit // 2 ? @limit : cap * 2
+    end
+    bigger = Pointer(UInt8).malloc(cap.to_u64)
+    bigger.copy_from(@buf, @size) if @size > 0
+    @buf = bigger
+    @cap = cap
+  end
+
+  def text : String
+    from = @buf
+    n = @size
+    String.new(n) { |p| p.copy_from(from, n) }
   end
 end
 
@@ -439,7 +495,7 @@ end
 # Sends *request* on *conn* and reads the whole answer, counting its body:
 # the head parsed in place, the body read past through the connection's one
 # buffer, framed by its length, by chunks, or by the connection's close.
-pub def exchange(conn : Conn, request : String, head_request : Bool, want_location : Bool, limits : Limits) : Answer | Fault | Cancelled
+pub def exchange(conn : Conn, request : String, head_request : Bool, want_location : Bool, limits : Limits, sink : BodySink | Nil = nil) : Answer | Fault | Cancelled
   started_empty = conn.held == 0
   sent = conn.send(request, limits)
   if sent.is_a?(Fault)
@@ -470,17 +526,18 @@ pub def exchange(conn : Conn, request : String, head_request : Bool, want_locati
   # A 101 hands the connection to another protocol: it carries no more HTTP.
   keep = head.status != 101 && (head.http10 ? head.keep_alive && !head.close : !head.close)
   bytes = 0_i64
+  sink.reset if sink.is_a?(BodySink)
   unless bodiless
     if head.chunked
-      counted = read_chunked(conn, limits)
+      counted = read_chunked(conn, limits, sink)
       return counted unless counted.is_a?(Int64)
       bytes = counted
     elsif head.length >= 0
-      counted = read_length(conn, head.length, limits)
+      counted = read_length(conn, head.length, limits, sink)
       return counted unless counted.is_a?(Int64)
       bytes = counted
     else
-      counted = read_to_close(conn, limits)
+      counted = read_to_close(conn, limits, sink)
       return counted unless counted.is_a?(Int64)
       bytes = counted
       keep = false
@@ -490,7 +547,7 @@ pub def exchange(conn : Conn, request : String, head_request : Bool, want_locati
   Answer.new(head.status, bytes, first_byte, keep, head.location)
 end
 
-def read_length(conn : Conn, length : Int64, limits : Limits) : Int64 | Fault | Cancelled
+def read_length(conn : Conn, length : Int64, limits : Limits, sink : BodySink | Nil) : Int64 | Fault | Cancelled
   left = length
   while left > 0
     if conn.held == 0
@@ -499,20 +556,23 @@ def read_length(conn : Conn, length : Int64, limits : Limits) : Int64 | Fault | 
       return Fault.new("connection_closed", "the server closed the connection #{left} bytes before the end of the body") if got == 0
     end
     take = conn.held.to_i64 < left ? conn.held : left.to_i32
+    conn.pour(sink, take) if sink.is_a?(BodySink)
     conn.consume(take)
     left -= take
   end
   length
 end
 
-def read_to_close(conn : Conn, limits : Limits) : Int64 | Fault | Cancelled
+def read_to_close(conn : Conn, limits : Limits, sink : BodySink | Nil) : Int64 | Fault | Cancelled
   total = conn.held.to_i64
+  conn.pour(sink, conn.held) if sink.is_a?(BodySink)
   conn.consume(conn.held)
   while true
     got = conn.fill(limits)
     return got unless got.is_a?(Int32)
     break if got == 0
     total += got
+    conn.pour(sink, conn.held) if sink.is_a?(BodySink)
     conn.consume(conn.held)
   end
   total
@@ -529,7 +589,7 @@ def held_line(conn : Conn, limits : Limits) : Int32 | Fault | Cancelled
   end
 end
 
-def read_chunked(conn : Conn, limits : Limits) : Int64 | Fault | Cancelled
+def read_chunked(conn : Conn, limits : Limits, sink : BodySink | Nil) : Int64 | Fault | Cancelled
   total = 0_i64
   while true
     eol = held_line(conn, limits)
@@ -547,7 +607,7 @@ def read_chunked(conn : Conn, limits : Limits) : Int64 | Fault | Cancelled
       end
       return total
     end
-    counted = read_length(conn, size, limits)
+    counted = read_length(conn, size, limits, sink)
     return counted unless counted.is_a?(Int64)
     total += size
     eol = held_line(conn, limits)
