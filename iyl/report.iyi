@@ -249,6 +249,32 @@ pub def to_json(plan : Plan, outcome : Outcome, verdict : Verdict) : String
           end
         end
       end
+      if plan.checks.any?
+        json.field("assertions") do
+          json.object do
+            json.field("answers_judged", t.check_requests)
+            json.field("answers_failed", t.check_failed)
+            json.field("failure_rate_percent", round3(percent(t.check_failed, t.check_requests)))
+            json.field("max_failure_rate_percent", plan.checks.max_fail_rate)
+            json.field("checks") do
+              json.array do
+                plan.checks.list.each_with_index do |a, i|
+                  c = t.checks[i]
+                  json.object do
+                    json.field("assertion", a.label)
+                    json.field("kind", a.kind)
+                    json.field("evaluated", c.evaluated)
+                    json.field("failed", c.failed)
+                    c.sample.empty? ? json.field("sample", nil) : json.field("sample", c.sample)
+                  end
+                end
+              end
+            end
+          end
+        end
+      else
+        json.field("assertions", nil)
+      end
       if t.urls.empty?
         json.field("urls", nil)
       else
@@ -330,13 +356,13 @@ pub def to_csv(plan : Plan, outcome : Outcome, verdict : Verdict) : String
   t = outcome.tally
   h = t.latency
   c = t.corrected
-  header = "title,requests,responses,ok,failed,transport_errors,elapsed_seconds,requests_per_second,failure_rate_percent,avg_ms,p50_ms,p90_ms,p95_ms,p99_ms,p999_ms,max_ms,corrected_p50_ms,corrected_p99_ms,total_bytes,exit_code,reason"
+  header = "title,requests,responses,ok,failed,transport_errors,elapsed_seconds,requests_per_second,failure_rate_percent,avg_ms,p50_ms,p90_ms,p95_ms,p99_ms,p999_ms,max_ms,corrected_p50_ms,corrected_p99_ms,total_bytes,exit_code,reason,assertion_failed_answers"
   cells = [csv_cell(plan.title), t.requests.to_s, t.responses.to_s, t.ok.to_s, t.failed.to_s, t.faults.to_s,
            sprintf("%.3f", outcome.elapsed_s), sprintf("%.3f", requests_per_second(outcome)), sprintf("%.3f", failure_percent(t)),
            sprintf("%.3f", h.avg), sprintf("%.3f", h.percentile(50.0)), sprintf("%.3f", h.percentile(90.0)),
            sprintf("%.3f", h.percentile(95.0)), sprintf("%.3f", h.percentile(99.0)), sprintf("%.3f", h.percentile(99.9)),
            sprintf("%.3f", h.maximum), sprintf("%.3f", c.percentile(50.0)), sprintf("%.3f", c.percentile(99.0)),
-           t.bytes.to_s, verdict.exit_code.to_s, verdict.reason]
+           t.bytes.to_s, verdict.exit_code.to_s, verdict.reason, t.check_failed.to_s]
   header + "\n" + cells.join(",") + "\n"
 end
 
@@ -477,6 +503,18 @@ pub def to_text(plan : Plan, outcome : Outcome, verdict : Verdict) : String
       io << "\n"
     end
 
+    if plan.checks.any?
+      io << p.bold("Assertions") << p.dim("  #{grouped(t.check_requests)} answers judged, #{grouped(t.check_failed)} broke one") << "\n"
+      plan.checks.list.each_with_index do |a, i|
+        c = t.checks[i]
+        mark = c.failed == 0 ? p.green("✔") : p.red("✘")
+        io << "  " << mark << " " << a.label << "  " << p.dim("#{grouped(c.failed)} of #{grouped(c.evaluated)} failed")
+        io << "  " << p.red(c.sample) unless c.sample.empty?
+        io << "\n"
+      end
+      io << "\n"
+    end
+
     if plan.rate > 0.0
       io << p.bold("Schedule") << "\n"
       attained = rps * 100.0 / plan.rate
@@ -567,6 +605,14 @@ pub def to_markdown(plan : Plan, outcome : Outcome, verdict : Verdict) : String
       fault_categories.each do |kind|
         f = t.fault_kinds[kind]?
         io << "| " << kind << " | " << grouped(f.count) << " |\n" if f.is_a?(FaultTally)
+      end
+      io << "\n"
+    end
+    if plan.checks.any?
+      io << "| Assertion | Failed | Judged | First failure |\n|---|---:|---:|---|\n"
+      plan.checks.list.each_with_index do |a, i|
+        c = t.checks[i]
+        io << "| `" << a.label << "` | " << grouped(c.failed) << " | " << grouped(c.evaluated) << " | " << c.sample << " |\n"
       end
       io << "\n"
     end

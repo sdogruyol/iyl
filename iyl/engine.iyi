@@ -11,7 +11,7 @@ import iyl/plan::{Plan, Prepared, request_target, request_tail}
 import iyl/target::{Target, resolve_location}
 import iyl/fault::{ConfigError}
 import iyl/tally::{Tally}
-import iyl/wire::{Conn, Answer, Fault, Limits, DnsCache, open, exchange, now_ns}
+import iyl/wire::{Conn, Answer, Fault, Limits, DnsCache, BodySink, open, exchange, now_ns}
 
 # How long requests still in flight when a timed run ends may take to finish
 # before they are abandoned.
@@ -106,10 +106,13 @@ class Agent
   @tls : TlsConfig
   @pool : Hash(String, Conn)
   @random : Random
+  # Where an answer's body is kept for the assertions, when there are any.
+  @sink : BodySink | Nil
 
   def initialize(@plan : Plan, @live : Live, @tally : Tally, @dns : DnsCache, @tls : TlsConfig, seed : UInt64)
     @pool = {} of String => Conn
     @random = Random.new(seed)
+    @sink = plan.checks.any? ? BodySink.new(plan.checks.max_body) : nil
   end
 
   def close_all : Nil
@@ -221,7 +224,7 @@ class Agent
         record_fault(prepared, start, conn, measure)
         return true
       end
-      answer = exchange(conn, request, head_request, @plan.follow_redirects, limits)
+      answer = exchange(conn, request, head_request, @plan.follow_redirects, limits, measure ? @sink : nil)
       if answer.is_a?(Cancelled)
         drop(target)
         @tally.abandon if measure
@@ -261,9 +264,19 @@ class Agent
       end
       if measure
         finish = now_ns
-        @tally.response(prepared.index, scheduled, start, answer.first_byte_ns, finish, status, @plan.success?(status), answer.body_bytes)
+        ok = @plan.success?(status)
+        sink = @sink
+        # Judged after the clock stopped: the time an assertion takes is not
+        # the target's. Only an answer that counts as a success is judged; a
+        # failed status is already a failure.
+        if ok && sink.is_a?(BodySink)
+          verdicts = @plan.checks.evaluate(sink.text, sink.truncated)
+          @tally.checked(verdicts)
+          ok = false if verdicts.any? { |verdict| !verdict.nil? }
+        end
+        @tally.response(prepared.index, scheduled, start, answer.first_byte_ns, finish, status, ok, answer.body_bytes)
         @live.done.add(1_i64)
-        @live.failures.add(1_i64) unless @plan.success?(status)
+        @live.failures.add(1_i64) unless ok
       end
       return true
     end
@@ -293,7 +306,7 @@ end
 # worker, and the tally they all write.
 def work(plan : Plan, live : Live, index : Int32) : Tally
   urls = plan.targets.size
-  tally = Tally.new(urls > 1 && urls <= 1000 ? urls : 0)
+  tally = Tally.new(urls > 1 && urls <= 1000 ? urls : 0, plan.checks.list.size)
   tls = tls_for(plan)
   dns = DnsCache.new
   mine = share_of(plan.connections, plan.workers, index)
@@ -425,7 +438,7 @@ pub def run(plan : Plan) : Outcome
     STDERR.print("\r\e[K")
     STDERR.flush
   end
-  total = Tally.new(tallies.empty? ? 0 : tallies[0].urls.size)
+  total = Tally.new(tallies.empty? ? 0 : tallies[0].urls.size, plan.checks.list.size)
   tallies.each { |t| total.merge(t) }
   # The measured window: until the last answer, or the deadline when the
   # run kept to it, or the moment a signal stopped it.

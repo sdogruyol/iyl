@@ -9,6 +9,7 @@ import std/math::{Math}
 import std/x509::{Certificate, X509Error}
 import std/json::{JSON}
 import iyl/fault::{ConfigError}
+import iyl/check::{Checks, Assertion, body_assertion, parse_json_assertion}
 import iyl/duration::{parse_duration}
 import iyl/target::{Target, parse_target}
 import iyl/plan::{Plan, Prepared, Gate, version, request_target, request_tail}
@@ -41,7 +42,9 @@ def valued : Array(String)
    "--proxy", "--cacert", "--success-status", "-o", "--output-format", "--save",
    "--latency-correction", "--url-threshold", "--baseline", "--max-regression",
    "--max-p50", "--max-p75", "--max-p90", "--max-p95", "--max-p99", "--max-p999",
-   "--max-avg", "--max-latency", "--min-rps", "--max-fail-rate"]
+   "--max-avg", "--max-latency", "--min-rps", "--max-fail-rate",
+   "--assert-body-contains", "--assert-body-not-contains", "--assert-json", "--assert-max-body",
+   "--max-assertion-fail-rate"]
 end
 
 # Flags that stand alone.
@@ -187,6 +190,10 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   fail_on_rate_miss = false
   baseline_path = nil
   max_regression = 10.0
+  assertions = [] of Assertion
+  assert_max_body = Checks.none.max_body
+  assert_fail_rate = 0.0
+  assert_option : String | Nil = nil
 
   i = 0
   while i < args.size
@@ -326,6 +333,17 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
       return ConfigError.new("#{flag} '#{v}': #{metric} is not one of #{gate_names.join(", ")}") unless gate_names.includes?(metric)
       pattern = words[0, words.size - 2].join(" ")
       url_gates << {pattern, metric, words[words.size - 1]}
+    when "--assert-body-contains"     then assertions << body_assertion("body-contains", v)!
+    when "--assert-body-not-contains" then assertions << body_assertion("body-not-contains", v)!
+    when "--assert-json"              then assertions << parse_json_assertion(v)!
+    when "--assert-max-body"
+      assert_max_body = positive_int(v, flag)!
+      assert_option = flag
+    when "--max-assertion-fail-rate"
+      n = v.strip.chomp("%").to_f?
+      return ConfigError.new("#{flag} needs a percentage from 0 to 100, got '#{v}'") unless n.is_a?(Float64) && n >= 0.0 && n <= 100.0
+      assert_fail_rate = n
+      assert_option = flag
     when "--baseline" then baseline_path = v
     when "--max-regression"
       n = v.strip.chomp("%").to_f?
@@ -345,6 +363,9 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   duration_ns = 10_000_000_000_i64 if requests == 0 && duration_ns == 0
   return ConfigError.new("--warmup cannot be negative") if warmup_ns < 0
   success = parse_statuses(success_text)!
+  if (option = assert_option) && assertions.empty?
+    return ConfigError.new("#{option} has no assertion to apply to: give --assert-json, --assert-body-contains or --assert-body-not-contains")
+  end
 
   proxy = nil
   proxy_auth = nil
@@ -413,7 +434,8 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   Plan.new(List.new(prepared), method, sent_body, header_list, connections, workers, requests, duration_ns, warmup_ns,
     rate, timeout_ms, request_timeout_ns, keepalive, follow, max_redirects, proxy, proxy_auth, cacert, random_path,
     success, success_text, format, save_path, progress, color && format == "text", correction, List.new(gates),
-    fail_on_error, fail_on_transport, fail_on_rate_miss, baseline_path, baseline_text, max_regression)
+    fail_on_error, fail_on_transport, fail_on_rate_miss, baseline_path, baseline_text, max_regression,
+    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate))
 end
 
 pub def usage : String
@@ -481,6 +503,20 @@ pub def usage : String
                                 gate latency measured from the schedule (default on)
         --baseline PATH         compare with an earlier JSON report
         --max-regression PCT    allowed slowdown against --baseline (default 10)
+
+  Assertions (an answer that breaks one counts as failed; judged only when its status succeeded):
+        --assert-json 'PATH OP [VALUE]'
+                                a value in a JSON body, repeatable: '.status == ok',
+                                '.items[0].price < 20', '.error missing'
+                                OP: == != < <= > >= contains exists missing
+                                VALUE is JSON (5, true, "ok", [1]) or plain text (ok)
+        --assert-body-contains TEXT
+        --assert-body-not-contains TEXT
+                                text the body must, or must not, hold; repeatable
+        --assert-max-body BYTES
+                                how much of a body is kept to judge (default 1048576)
+        --max-assertion-fail-rate PCT
+                                answers allowed to break an assertion (default 0)
 
     -h, --help                  this text
     -V, --version               the version
