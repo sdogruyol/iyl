@@ -46,7 +46,7 @@ jobs:
           iyi build --release -o bin/target_server test/support/target_server.iyi
           bin/target_server 3000 &
           sleep 1
-          bin/iyl http://127.0.0.1:3000/ -d 2s -c 8 --max-p99 1s --save result.json -o markdown >> "$GITHUB_STEP_SUMMARY"
+          bin/iyl http://127.0.0.1:3000/ -d 2s -c 8 --max-p99 1s --save result.json --junit result.xml -o markdown >> "$GITHUB_STEP_SUMMARY"
 
       - name: Assertions
         shell: bash
@@ -55,8 +55,9 @@ jobs:
             --assert-json '.status == ok' --assert-json '.items[1].id == 2' --assert-body-contains '"n":3'
           # A 200 that says the wrong thing must fail the build: exit 1.
           status=0
-          bin/iyl http://127.0.0.1:3000/json -n 50 -c 4 --no-progress --assert-json '.n > 5' || status=$?
+          bin/iyl http://127.0.0.1:3000/json -n 50 -c 4 --no-progress --no-annotations --assert-json '.n > 5' --junit broken.xml || status=$?
           test "$status" = 1
+          grep -q '<failure type="assertion_failed"' broken.xml
 
       - name: Compare
         shell: bash
@@ -66,3 +67,12 @@ jobs:
           status=0
           bin/iyl compare result.json missing.json || status=$?
           test "$status" = 2
+
+      - name: JUnit
+        shell: bash
+        run: |
+          grep -q '<testsuites ' result.xml
+          grep -q '</testsuites>' result.xml
+          grep -q 'name="max-p99"' result.xml
+          # A flag-less run under GITHUB_ACTIONS writes its notice on stderr.
+          bin/iyl http://127.0.0.1:3000/ -n 20 --no-progress -o quiet 2>&1 | grep -q '^::notice title=iyl::'
