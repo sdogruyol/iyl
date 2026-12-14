@@ -1,0 +1,33 @@
+module test/fdlimit_test
+
+import iyl/fdlimit::{required, hard_shortfall, show}
+
+test "a connection needs a descriptor and the headroom" do
+  assert_eq 164_u64, required(100)
+end
+
+test "a hard limit that covers the connections needs no sentence" do
+  assert_eq nil, hard_shortfall(100, 164_u64)
+  assert_eq nil, hard_shortfall(100, 1_048_576_u64)
+end
+
+test "a hard limit one short names both numbers and what to do" do
+  message = hard_shortfall(100, 163_u64)
+  assert message.is_a?(String)
+  text = message.as(String)
+  assert text.includes?("hard limit is 163")
+  assert text.includes?("164 are needed for 100 connections")
+  assert text.includes?("ulimit -Hn 164")
+  assert text.includes?("99 at most")
+end
+
+test "a hard limit below the headroom still offers one connection" do
+  text = hard_shortfall(10, 30_u64).as(String)
+  assert text.includes?("1 at most")
+end
+
+test "the platforms' no-limit values read as unlimited" do
+  assert_eq "unlimited", show(0xffffffffffffffff_u64)
+  assert_eq "unlimited", show(0x7fffffffffffffff_u64)
+  assert_eq "1024", show(1024_u64)
+end
