@@ -1,0 +1,125 @@
+@[Unsafe("the descriptor limit is read and raised through the platform's raw calls, over two 64-bit words kept on the stack")]
+module iyl/fdlimit
+
+# A load generator that runs out of file descriptors mid-run does not say so:
+# iyi panics inside the event loop, or every connect fails and the report
+# reads as a target that is down. So the limit is checked, and raised toward
+# the hard limit when it can be, before a single connection opens.
+
+{% unless (flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64))) || flag?(:darwin) || flag?(:win32) %}
+  {% raise "iyl/fdlimit reaches the descriptor limit through Linux's prlimit64, darwin's libSystem " \
+           "or nothing on Windows, and this target has none of them." %}
+{% end %}
+
+{% if flag?(:darwin) %}
+  lib LibC
+    fun getrlimit(resource : Int32, limit : Void*) : Int32
+    fun setrlimit(resource : Int32, limit : Void*) : Int32
+  end
+{% end %}
+
+# What a process may hold open besides its connections: stdio, DNS, the file
+# a report is saved to. Generous rather than exact.
+HEADROOM = 64_u64
+
+# RLIMIT_NOFILE: 7 on Linux, 8 on darwin.
+{% if flag?(:darwin) %}
+  RESOURCE_NOFILE = 8
+{% else %}
+  RESOURCE_NOFILE = 7_i64
+{% end %}
+
+pub struct Limits
+  getter soft : UInt64
+  getter hard : UInt64
+
+  def initialize(@soft : UInt64, @hard : UInt64)
+  end
+end
+
+# What the connections need: one descriptor each, and the headroom.
+pub def required(connections : Int32) : UInt64
+  connections.to_u64 + HEADROOM
+end
+
+# The sentence for a hard limit the process cannot get past, or nil when it
+# can: the soft limit is then raised, and nothing needs saying.
+pub def hard_shortfall(connections : Int32, hard : UInt64) : String?
+  need = required(connections)
+  return nil if hard >= need
+  room = hard > HEADROOM ? hard - HEADROOM : 1_u64
+  "the open file limit is too low: its hard limit is #{show(hard)} and #{need} are needed for #{connections} connections\n" \
+  "  raise the hard limit (`ulimit -Hn #{need}` as root, or LimitNOFILE=#{need} in the systemd unit), or use fewer connections, #{room} at most"
+end
+
+# A limit as a person writes it: the platforms' "no limit" values are huge.
+pub def show(limit : UInt64) : String
+  limit > 4_611_686_018_427_387_904_u64 ? "unlimited" : limit.to_s
+end
+
+# Raises the soft limit to what *connections* need when it is below that and
+# the hard limit allows. Answers nil when the process can open them, or the
+# sentence that says what to change when it cannot.
+pub def reserve(connections : Int32) : String?
+  {% if flag?(:win32) %}
+    # Windows has no per-process descriptor limit to raise.
+    nil
+  {% else %}
+    limits = read_limits
+    return nil if limits.nil?
+    need = required(connections)
+    return nil if limits.soft >= need
+    shortfall = hard_shortfall(connections, limits.hard)
+    return shortfall unless shortfall.nil?
+    return nil if write_soft(need, limits.hard)
+    "the open file limit is too low: #{limits.soft} is available and #{need} are needed for #{connections} connections, and the system refused to raise it\n" \
+    "  raise it with `ulimit -n #{need}`, or use fewer connections"
+  {% end %}
+end
+
+{% unless flag?(:win32) %}
+  # The limits now, or nil when the system will not say.
+  def read_limits : Limits?
+    pair = uninitialized UInt64[2]
+    words = pointerof(pair).as(UInt64*)
+    {% if flag?(:linux) %}
+      return nil if prlimit(0_i64, RESOURCE_NOFILE, Pointer(Void).new(0_u64), words.as(Void*)) < 0_i64
+    {% else %}
+      return nil if LibC.getrlimit(RESOURCE_NOFILE, words.as(Void*)) != 0
+    {% end %}
+    Limits.new(words[0], words[1])
+  end
+
+  # Whether the soft limit now stands at *soft*, the hard limit unchanged.
+  def write_soft(soft : UInt64, hard : UInt64) : Bool
+    pair = uninitialized UInt64[2]
+    words = pointerof(pair).as(UInt64*)
+    words[0] = soft
+    words[1] = hard
+    {% if flag?(:linux) %}
+      prlimit(0_i64, RESOURCE_NOFILE, words.as(Void*), Pointer(Void).new(0_u64)) >= 0_i64
+    {% else %}
+      LibC.setrlimit(RESOURCE_NOFILE, words.as(Void*)) == 0
+    {% end %}
+  end
+
+  {% if flag?(:linux) %}
+    # prlimit64(pid, resource, new, old): pid 0 is this process. Answers 0, or
+    # the negated errno.
+    def prlimit(pid : Int64, resource : Int64, new : Void*, old : Void*) : Int64
+      result = uninitialized Int64
+      {% if flag?(:x86_64) %}
+        asm("syscall" : "={rax}"(result)
+                      : "{rax}"(302_i64), "{rdi}"(pid), "{rsi}"(resource), "{rdx}"(new), "{r10}"(old)
+                      : "rcx", "r11", "memory"
+                      : "volatile")
+      {% else %}
+        asm("svc #0" : "={x0}"(result)
+                     : "{x8}"(261_i64), "{x0}"(pid), "{x1}"(resource), "{x2}"(new), "{x3}"(old)
+                     : "memory"
+                     : "volatile")
+      {% end %}
+      result
+    end
+  {% end %}
+{% end %}

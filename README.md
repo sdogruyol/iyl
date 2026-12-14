@@ -73,7 +73,7 @@ iyl --urls-file urls.txt -d 30s -c 50 \
 |---|---|
 | `-n, --requests N` | send N requests in all |
 | `-d, --duration TIME` | run for TIME: `30`, `30s`, `2m`, `1h30m`, `500ms` (default 10s). With `-n` too, the run ends at whichever comes first |
-| `-c, --connections N` | connections open at once (default 10) |
+| `-c, --connections N` | connections open at once (default 10); the open file limit is raised toward its hard limit when N needs it, and a hard limit too low for N is a usage error (2), not a run of failed connects |
 | `-w, --workers N` | threads driving them (default: the cores, at most one per connection) |
 | `-q, --rate R` | requests a second across all connections, fractions allowed |
 | `--warmup TIME` | load without measuring first; its connections stay open for the run |

@@ -5,6 +5,7 @@ import iyl/cli::{Help, ShowVersion, parse_args, usage}
 import iyl/fault::{ConfigError}
 import iyl/plan::{version}
 import iyl/engine::{run}
+import iyl/fdlimit::{reserve}
 import iyl/verdict::{judge}
 import iyl/report::{to_text, to_json, to_csv, to_markdown}
 
@@ -24,6 +25,11 @@ in ConfigError
   # `iyl/plan` itself; the class is named in full.
 in Iyl::Plan::Plan
   plan = parsed
+  problem = reserve(plan.connections)
+  unless problem.nil?
+    STDERR.puts "iyl: #{problem}"
+    exit 2
+  end
   outcome = run(plan)
   verdict = judge(plan, outcome)
   save = plan.save_path
