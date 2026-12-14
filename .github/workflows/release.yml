@@ -1,0 +1,303 @@
+name: release
+
+# A tag `vX.Y.Z` builds, tests and publishes a release:
+#
+#   iyl-linux-x86_64  iyl-linux-aarch64   fully static (musl), run on any distro
+#   iyl-macos-arm64
+#   iyl-windows-x86_64.exe
+#   SHA256SUMS                            what scripts/install.* check against
+#
+# plus a multi-architecture image on ghcr.io and a moving major tag (`v1`)
+# for the GitHub Action. Every binary is smoke-tested before anything is
+# published, and the release is only created when all of them pass.
+#
+# Anything that is not a tag push is a dry run: the same builds and tests, and
+# nothing published. It runs by hand (Actions -> release -> Run workflow) and on
+# pull requests that touch the release machinery, so a broken release is found
+# on the branch that broke it and not on the day of the release.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "Dockerfile"
+      - ".dockerignore"
+
+permissions:
+  contents: read
+
+env:
+  # The installers read it; a new release of iyi is taken on deliberately.
+  IYI_VERSION: "0.22.0"
+
+jobs:
+  spec:
+    name: Spec
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.spec.outputs.tag }}
+      version: ${{ steps.spec.outputs.version }}
+      prerelease: ${{ steps.spec.outputs.prerelease }}
+      publish: ${{ steps.spec.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: spec
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            publish=true
+          else
+            # A dry run is a release of whatever version the source carries.
+            tag="v$(scripts/check-version.sh)"
+            publish=false
+          fi
+          scripts/check-version.sh "$tag"
+          # A release is not cut without notes: this fails the tag, not the day after.
+          if [ "$publish" = true ]; then scripts/release-notes.sh "$tag" > /dev/null; fi
+          prerelease=false
+          case "$tag" in *-*) prerelease=true ;; esac
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Format and tests
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: iyi fmt --check iyl.iyi iyl test
+      - run: iyi test
+
+  # The Linux binaries are compiled to objects here, for the two targets, and
+  # linked on the machine of the architecture they are for: iyi itself only
+  # runs on x86_64 Linux and Apple Silicon, but what it writes can be linked
+  # anywhere.
+  objects:
+    name: Compile (Linux objects)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Compile
+        run: |
+          mkdir objects
+          iyi build --release --cross-compile --target x86_64-linux-musl -o objects/iyl-linux-x86_64 iyl.iyi
+          iyi build --release --cross-compile --target aarch64-linux-musl -o objects/iyl-linux-aarch64 iyl.iyi
+          ls -l objects
+      - uses: actions/upload-artifact@v4
+        with:
+          name: objects
+          path: objects/*.o
+          retention-days: 1
+
+  linux:
+    name: Link and test (${{ matrix.arch }})
+    needs: objects
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: objects
+          path: objects
+      - name: Link, statically, against musl
+        run: |
+          mkdir dist
+          docker run --rm -v "$PWD:/w" -w /w alpine:3.20 sh -c '
+            apk add --no-cache build-base > /dev/null &&
+            cc objects/iyl-linux-${{ matrix.arch }}.o -o dist/iyl-linux-${{ matrix.arch }} -static'
+          ls -l dist
+      - name: Check it is static
+        run: |
+          ldd dist/iyl-linux-${{ matrix.arch }} 2>&1 | grep -q "not a dynamic executable"
+          file dist/iyl-linux-${{ matrix.arch }}
+      - name: Smoke
+        env:
+          IYL_SMOKE_HTTPS: https://example.com/
+        run: scripts/smoke.sh dist/iyl-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-linux-${{ matrix.arch }}
+          path: dist/iyl-linux-${{ matrix.arch }}
+          retention-days: 7
+
+  native:
+    name: Build and test (${{ matrix.asset }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            asset: iyl-macos-arm64
+          - os: windows-latest
+            asset: iyl-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install iyi (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/iyilang/iyi/master/install.ps1 | iex
+          "$env:LOCALAPPDATA\Programs\iyi\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Build
+        shell: bash
+        run: |
+          mkdir dist
+          iyi build --release -o "dist/${{ matrix.asset }}" iyl.iyi
+          ls -l dist
+      - name: Smoke
+        shell: bash
+        env:
+          IYL_SMOKE_HTTPS: https://example.com/
+        run: scripts/smoke.sh "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          retention-days: 7
+
+  image:
+    name: Container image
+    needs: [spec, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Lay the binaries out by platform
+        run: |
+          mkdir -p image/linux/amd64 image/linux/arm64
+          install -m 0755 dist/iyl-linux-x86_64 image/linux/amd64/iyl
+          install -m 0755 dist/iyl-linux-aarch64 image/linux/arm64/iyl
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: needs.spec.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.spec.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.spec.outputs.tag }}
+            type=semver,pattern={{major}},value=${{ needs.spec.outputs.tag }}
+            type=raw,value=dry-run,enable=${{ needs.spec.outputs.publish != 'true' }}
+      - name: Build for this machine and run it
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: iyl:test
+      - name: Test the image
+        run: |
+          docker run --rm iyl:test --version | grep -q '^iyl [0-9]'
+          # TLS with the roots the image carries, and DNS, from an empty root filesystem.
+          docker run --rm iyl:test https://example.com/ -n 5 -c 1 --no-progress --no-annotations -o quiet
+          docker image inspect iyl:test --format '{{.Size}} bytes'
+      - name: Build and push, both architectures
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.spec.outputs.publish == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    name: Publish
+    if: needs.spec.outputs.publish == 'true'
+    needs: [spec, verify, linux, native, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum iyl-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/iyl-*"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.spec.outputs.tag }}
+          VERSION: ${{ needs.spec.outputs.version }}
+          PRERELEASE: ${{ needs.spec.outputs.prerelease }}
+        run: |
+          scripts/release-notes.sh "$TAG" > notes.md
+          flags=""
+          [ "$PRERELEASE" = true ] && flags="--prerelease"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # A re-run after a partial failure: same release, same files.
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "iyl $VERSION" --notes-file notes.md $flags
+          fi
+
+  # `uses: sdogruyol/iyl@v1` follows the newest 1.x release.
+  major-tag:
+    name: Move the major tag
+    if: needs.spec.outputs.publish == 'true' && needs.spec.outputs.prerelease == 'false'
+    needs: [spec, release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Move vN to this release
+        env:
+          TAG: ${{ needs.spec.outputs.tag }}
+        run: |
+          major="${TAG%%.*}"
+          git tag -f "$major" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$major"
