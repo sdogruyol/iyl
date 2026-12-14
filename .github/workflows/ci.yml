@@ -216,7 +216,8 @@ jobs:
           sh scripts/install.sh --version "$THIS_VERSION" --dir "$RUNNER_TEMP/sh-install"
           # A byte that is not the release's byte installs nothing.
           cp -r release tampered
-          sed -i.bak 's/^./0/' tampered/SHA256SUMS
+          # `x` is not a hex digit, so the line can never still match by luck.
+          sed -i.bak 's/^./x/' tampered/SHA256SUMS
           status=0
           IYL_RELEASE_URL="${IYL_RELEASE_URL%/release}/tampered" sh scripts/install.sh --version "$THIS_VERSION" --dir "$RUNNER_TEMP/never" || status=$?
           test "$status" = 1
@@ -234,7 +235,7 @@ jobs:
           ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\ps-install" -NoPathUpdate
           # A byte that is not the release's byte installs nothing.
           Copy-Item -Recurse release tampered
-          (Get-Content tampered\SHA256SUMS) -replace '^.', '0' | Set-Content tampered\SHA256SUMS
+          (Get-Content tampered\SHA256SUMS) -replace '^.', 'x' | Set-Content tampered\SHA256SUMS
           $env:IYL_RELEASE_URL = (Resolve-Path tampered).Path
           $refused = $false
           try { ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\never" -NoPathUpdate } catch { $refused = $true }
