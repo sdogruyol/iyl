@@ -163,6 +163,12 @@ jobs:
         shell: bash
         run: sh github-action/test.sh
 
+      # The build below says what iyl/plan.iyi says, so that is the version
+      # the release laid out here is for.
+      - name: The version under test
+        shell: bash
+        run: echo "THIS_VERSION=$(scripts/check-version.sh)" >> "$GITHUB_ENV"
+
       - name: Install iyi (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
@@ -204,15 +210,15 @@ jobs:
         run: |
           # Not onto the PATH of the steps after: the action's own install is tried below.
           unset GITHUB_PATH
-          sh scripts/install.sh --version 1.0.0 --dir "$RUNNER_TEMP/sh-install"
-          test "$("$RUNNER_TEMP/sh-install/iyl$IYL_EXE" --version)" = "iyl 1.0.0"
+          sh scripts/install.sh --version "$THIS_VERSION" --dir "$RUNNER_TEMP/sh-install"
+          test "$("$RUNNER_TEMP/sh-install/iyl$IYL_EXE" --version)" = "iyl $THIS_VERSION"
           # An upgrade over what is there.
-          sh scripts/install.sh --version 1.0.0 --dir "$RUNNER_TEMP/sh-install"
+          sh scripts/install.sh --version "$THIS_VERSION" --dir "$RUNNER_TEMP/sh-install"
           # A byte that is not the release's byte installs nothing.
           cp -r release tampered
           sed -i.bak 's/^./0/' tampered/SHA256SUMS
           status=0
-          IYL_RELEASE_URL="${IYL_RELEASE_URL%/release}/tampered" sh scripts/install.sh --version 1.0.0 --dir "$RUNNER_TEMP/never" || status=$?
+          IYL_RELEASE_URL="${IYL_RELEASE_URL%/release}/tampered" sh scripts/install.sh --version "$THIS_VERSION" --dir "$RUNNER_TEMP/never" || status=$?
           test "$status" = 1
           test ! -e "$RUNNER_TEMP/never/iyl$IYL_EXE"
 
@@ -221,9 +227,9 @@ jobs:
         shell: pwsh
         run: |
           $env:GITHUB_PATH = $null
-          $env:IYL_VERSION = "1.0.0"
+          $env:IYL_VERSION = $env:THIS_VERSION
           ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\ps-install" -NoPathUpdate
-          if ((& "$env:RUNNER_TEMP\ps-install\iyl.exe" --version) -ne "iyl 1.0.0") { throw "wrong version" }
+          if ((& "$env:RUNNER_TEMP\ps-install\iyl.exe" --version) -ne "iyl $env:THIS_VERSION") { throw "wrong version" }
           # An upgrade over what is there.
           ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\ps-install" -NoPathUpdate
           # A byte that is not the release's byte installs nothing.
@@ -248,7 +254,7 @@ jobs:
         id: act
         uses: ./
         with:
-          version: "1.0.0"
+          version: ${{ env.THIS_VERSION }}
           url: http://127.0.0.1:8765/
           requests: "100"
           connections: "4"
@@ -273,14 +279,14 @@ jobs:
           test -f "${{ steps.act.outputs.result-file }}"
           test -f iyl.xml
           # The action left iyl on the PATH for the steps after it.
-          test "$(iyl --version)" = "iyl 1.0.0"
+          test "$(iyl --version)" = "iyl $THIS_VERSION"
 
       - name: The action fails the step on a breached gate
         id: breach
         uses: ./
         continue-on-error: true
         with:
-          version: "1.0.0"
+          version: ${{ env.THIS_VERSION }}
           url: http://127.0.0.1:8765/
           requests: "50"
           max-p99: 1us
@@ -296,7 +302,7 @@ jobs:
         id: limit
         uses: ./
         with:
-          version: "1.0.0"
+          version: ${{ env.THIS_VERSION }}
           command: find-limit
           url: http://127.0.0.1:8765/
           duration: 1s
