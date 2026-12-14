@@ -502,6 +502,7 @@ pub def usage : String
 
   Usage: iyl [options] <url>...
          iyl compare [options] BEFORE.json AFTER.json   (iyl compare --help)
+         iyl find-limit [options] <url>...              (iyl find-limit --help)
 
   Load:
     -n, --requests N            send N requests in all

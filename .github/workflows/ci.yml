@@ -117,3 +117,22 @@ jobs:
           status=0
           bin/iyl http://127.0.0.1:3000/ --stages "300ms:0" -o quiet || status=$?
           test "$status" = 2
+
+      - name: Find limit
+        shell: bash
+        run: |
+          # A target that does 10 ms of work a request on one thread: 100 a second.
+          bin/target_server 3001 1 &
+          sleep 1
+          url=http://127.0.0.1:3001/spin/10
+          bin/iyl find-limit $url -d 1s -c 16 --max-p99 150ms --from 25 --precision 30 --max-trials 8 \
+            --no-progress --json > limit.json
+          grep -q '"mode": "find-limit"' limit.json
+          grep -q '"failed_at_per_second": [0-9]' limit.json
+          # A minimum above any limit it can find: exit 1.
+          status=0
+          bin/iyl find-limit $url -d 1s -c 16 --max-p99 150ms --from 25 --precision 50 --max-trials 4 --min-limit 100000 -o quiet || status=$?
+          test "$status" = 1
+          status=0
+          bin/iyl find-limit $url --stages 5s:10 -o quiet || status=$?
+          test "$status" = 2

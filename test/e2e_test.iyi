@@ -13,6 +13,17 @@ import iyl/engine::{run, Outcome}
 import iyl/verdict::{judge, Verdict}
 import iyl/report::{to_json, to_text, to_csv, to_markdown, gate_text}
 import iyl/ci::{to_junit, to_annotations}
+import iyl/limit::{prepare, drive, run_trial, Prepared}
+
+# One request at a time may be in /serial: a capacity, of 1000/MS a second at
+# best, that does not depend on how many connections ask.
+class Counter
+  getter token = Channel(Int32).new(1)
+
+  def initialize
+    @token.send(0)
+  end
+end
 
 class Seen
   getter requests = [] of Request
@@ -22,7 +33,7 @@ class Seen
   end
 end
 
-def answer(req : Request, seen : Seen) : Response
+def answer(req : Request, seen : Seen, counter : Counter) : Response
   seen.requests << req
   path = req.path
   if path.starts_with?("/status/")
@@ -32,6 +43,11 @@ def answer(req : Request, seen : Seen) : Response
     Response.new(200, "slow")
   elsif path == "/redirect"
     Response.new(302, "", {"Location" => "/ok"})
+  elsif path.starts_with?("/serial/")
+    counter.token.receive
+    sleep(path[8, path.bytesize - 8].to_i)
+    counter.token.send(0)
+    Response.new(200, "serial")
   elsif path == "/hiccup"
     # The tenth request of a run stalls the target for 600 ms.
     seen.hiccups += 1
@@ -63,6 +79,7 @@ end
 listener = IyiSocket.listen("127.0.0.1", 0)
 base = "http://127.0.0.1:#{listener.local_port}"
 seen = Seen.new
+counter = Counter.new
 stop = Channel(Int32).new(1)
 
 group do |g|
@@ -72,7 +89,7 @@ group do |g|
     0
   end
   g.spawn do
-    Server.serve(listener, workers: 1) { |req| answer(req, seen) }
+    Server.serve(listener, workers: 1) { |req| answer(req, seen, counter) }
     0
   end
   g.spawn do
@@ -313,6 +330,45 @@ group do |g|
       assert_eq 0_i64, outcome.skipped
       assert verdict.gates.any? { |g| g.name == "fail-on-rate-miss" }
       assert_in_delta 60.0, outcome.tally.requests.to_f / outcome.elapsed_s, 15.0
+    end
+
+    # What is held is the search's logic against a real service, not its
+    # capacity in numbers, which the clock of the machine decides: rates a
+    # service this slow cannot sustain (a request every 10 ms or more, one at a
+    # time) fail, and rates far below it hold.
+    test "find-limit finds a rate that held and one that did not, against a service that serves one at a time" do
+      prepared = prepare(["#{base}/serial/10", "-d", "800ms", "-c", "16", "--max-p99", "150ms", "--from", "20", "--precision", "40", "--max-trials", "7"],
+        nil, false, false, true) { "" }.as(Prepared)
+      trials = 0
+      result = drive(prepared.options) do |rate|
+        trials += 1
+        run_trial(prepared.plan_for(rate), rate)
+      end
+      assert_eq trials, result.trials.size
+      assert_eq 20.0, result.trials[0].rate
+      assert result.trials[0].passed, "20 a second should hold: #{result.trials[0].breached}"
+      assert result.status == "limit" || result.status == "bracket", "status #{result.status}"
+      assert result.limit >= 20.0
+      assert result.failed_at > result.limit
+      assert result.failed_at <= 320.0
+      held = result.trials.select(&.passed).map(&.rate)
+      failed = result.trials.reject(&.passed).map(&.rate)
+      assert_eq result.limit, held.max
+      assert_eq result.failed_at, failed.min
+      # Every rate that failed was asked to hold the gates, and said which broke.
+      assert result.trials.reject(&.passed).all? { |t| !t.breached.empty? }
+      assert_eq 0, result.exit_code
+    end
+
+    test "find-limit's trials are held to the rate: a service that queues without failing still fails them" do
+      # No latency gate at all: only the attainment every trial is held to.
+      prepared = prepare(["#{base}/serial/10", "-d", "800ms", "-c", "16", "--from", "20", "--precision", "50", "--max-trials", "6"],
+        nil, false, false, true) { "" }.as(Prepared)
+      result = drive(prepared.options) { |rate| run_trial(prepared.plan_for(rate), rate) }
+      assert result.failed_at > 0.0, "nothing failed: #{result.trials.map(&.rate)}"
+      worst = result.trials.reject(&.passed).first
+      assert worst.breached.any? { |b| b.starts_with?("fail-on-rate-miss:") }
+      assert_eq 0.0, worst.failure_percent
     end
 
     test "a request past its deadline is a request_timeout" do

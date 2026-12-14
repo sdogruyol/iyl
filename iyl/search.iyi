@@ -1,0 +1,84 @@
+module iyl/search
+
+# The search behind `iyl find-limit`: the highest rate at which a service still
+# holds its gates, found by trying rates. It knows nothing of load; it is told
+# what each rate came to, and says which rate to try next.
+#
+# From the starting rate it doubles while the rate holds, until one does not;
+# if the first rate does not hold it halves until one does. That leaves a rate
+# that held and a rate that did not, and it halves the gap between them until
+# the gap is small beside the rate that held, or the trials are used up.
+
+pub class Search
+  getter from : Float64
+  # The rate it will not go above, or 0 for none.
+  getter cap : Float64
+  # The rate it will not go below.
+  getter floor : Float64
+  # How wide the gap between the rate that held and the one that did not may be
+  # left, as a share of the former.
+  getter precision : Float64
+  getter max_trials : Int32
+  # The highest rate that held, 0 until one has.
+  getter held : Float64
+  # The lowest rate that did not hold, 0 until one has not.
+  getter failed : Float64
+  getter trials : Int32
+  @next : Float64
+
+  def initialize(@from : Float64, @cap : Float64, @floor : Float64, @precision : Float64, @max_trials : Int32)
+    @held = 0.0
+    @failed = 0.0
+    @trials = 0
+    @next = @from
+  end
+
+  # What came of trying *rate*.
+  def record(rate : Float64, holds : Bool) : Nil
+    @trials += 1
+    if holds
+      @held = rate if rate > @held
+    else
+      @failed = rate if @failed == 0.0 || rate < @failed
+    end
+    @next = choose
+  end
+
+  # The rate to try next, or nil when the search is over.
+  def next_rate : Float64 | Nil
+    return nil if @trials >= @max_trials
+    @next > 0.0 ? @next : nil
+  end
+
+  private def choose : Float64
+    if @failed == 0.0
+      # Nothing has failed yet: climb.
+      return 0.0 if @cap > 0.0 && @held >= @cap
+      up = @held * 2.0
+      up = @cap if @cap > 0.0 && up > @cap
+      return up
+    end
+    if @held == 0.0
+      # Nothing has held yet: descend.
+      return 0.0 if @failed <= @floor
+      down = @failed / 2.0
+      return down < @floor ? @floor : down
+    end
+    return 0.0 if (@failed - @held) / @held <= @precision
+    (@held + @failed) / 2.0
+  end
+
+  # How the search ended, once it has:
+  #   `limit`      a rate held and the next one up did not, and they are close;
+  #   `bracket`    the same, with the trials used up before they were close;
+  #   `capped`     the rate held up to the cap, which is as high as it went;
+  #   `unbounded`  it held at every rate tried and never reached a cap;
+  #   `none`       not even the floor held.
+  def outcome : String
+    return "none" if @held == 0.0
+    if @failed == 0.0
+      return @cap > 0.0 && @held >= @cap ? "capped" : "unbounded"
+    end
+    (@failed - @held) / @held <= @precision ? "limit" : "bracket"
+  end
+end
