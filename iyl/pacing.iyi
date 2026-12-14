@@ -1,0 +1,159 @@
+module iyl/pacing
+
+import std/list::{List}
+import std/math::{Math}
+import std/text
+import std/format::{sprintf}
+import iyl/duration::{parse_duration}
+import iyl/fault::{ConfigError}
+
+# `--stages`: a load that changes over the run. The schedule stays what it is
+# under `--rate`, a fixed timeline that delay never moves: request k is due
+# when the requests the plan asks for, counted from the start, reach k. Here
+# the rate moves in straight lines, so that moment is read off the integral of
+# the rate rather than k times a gap.
+
+NS = 1_000_000_000.0
+
+# One stretch of the run, the rate going from *from* to *to* requests a second
+# in a straight line (a step when they are equal, an idle pause when both are
+# zero). Everything after the first four fields is derived once, here.
+pub struct Stage
+  getter duration_ns : Int64
+  getter from : Float64
+  getter to : Float64
+  # When it begins, from the start of the measured run.
+  getter start_ns : Int64
+  # The requests the plan has asked for before it: its first slot's index.
+  getter first_slot : Float64
+  # The requests it asks for itself: the area under its rate.
+  getter count : Float64
+
+  def initialize(@duration_ns : Int64, @from : Float64, @to : Float64, @start_ns : Int64, @first_slot : Float64)
+    @count = (@from + @to) / 2.0 * @duration_ns.to_f / NS
+  end
+
+  def end_ns : Int64
+    @start_ns + @duration_ns
+  end
+
+  # The requests asked for in the first *elapsed* nanoseconds of it.
+  def asked_by(elapsed_ns : Int64) : Float64
+    return 0.0 if elapsed_ns <= 0
+    return @count if elapsed_ns >= @duration_ns
+    t = elapsed_ns.to_f / NS
+    d = @duration_ns.to_f / NS
+    @from * t + (@to - @from) * t * t / (2.0 * d)
+  end
+
+  # How long into it the *m*th request of it is due, *m* counted from its
+  # first (0 <= m < count): the root of from*t + (to - from)*t^2/(2d) = m,
+  # written so that it needs no division by (to - from), which may be zero.
+  def due_after_ns(m : Float64) : Int64
+    return 0_i64 if m <= 0.0
+    d = @duration_ns.to_f / NS
+    root = Math.sqrt(@from * @from + 2.0 * (@to - @from) * m / d)
+    t = 2.0 * m / (@from + root)
+    ns = (t * NS).round.to_i64
+    ns > @duration_ns ? @duration_ns : ns
+  end
+end
+
+# `100`, or `100-500`: the rate a stage holds, or the two it ramps between.
+def parse_rates(text : String, whole : String) : Tuple(Float64, Float64) | ConfigError
+  bad = ConfigError.new("--stages '#{whole}': '#{text}' is not a rate: write 100 to hold it, or 100-500 to ramp")
+  halves = text.split('-')
+  return bad if halves.size > 2 || halves.empty?
+  low = halves[0].strip.to_f?
+  return bad unless low.is_a?(Float64) && low >= 0.0 && low < 1.0e12
+  return {low, low} if halves.size == 1
+  high = halves[1].strip.to_f?
+  return bad unless high.is_a?(Float64) && high >= 0.0 && high < 1.0e12
+  {low, high}
+end
+
+MAX_STAGES = 1000
+
+# `30s:100,1m:100-500,30s:0`: for each stage its length, a colon, and its rate
+# (held, or ramped from one to another). A rate of 0 is a pause.
+pub def parse_stages(text : String) : List(Stage) | ConfigError
+  pieces = text.split(',').map(&.strip).reject(&.empty?)
+  return ConfigError.new("--stages names no stage: write them as 30s:100,1m:100-500") if pieces.empty?
+  return ConfigError.new("--stages has more than #{MAX_STAGES} stages") if pieces.size > MAX_STAGES
+  stages = [] of Stage
+  start = 0_i64
+  slots = 0.0
+  pieces.each do |piece|
+    colon = piece.index(':')
+    unless colon.is_a?(Int32)
+      return ConfigError.new("--stages '#{piece}' is not a stage: write it as LENGTH:RATE, like 30s:100 or 1m:100-500")
+    end
+    length = parse_duration(piece[0, colon], "--stages")
+    return length if length.is_a?(ConfigError)
+    return ConfigError.new("--stages '#{piece}': a stage must be longer than 0") if length <= 0
+    rates = parse_rates(piece[colon + 1, piece.bytesize - colon - 1], piece)
+    return rates if rates.is_a?(ConfigError)
+    stage = Stage.new(length, rates[0], rates[1], start, slots)
+    stages << stage
+    start += length
+    slots += stage.count
+  end
+  last = stages[stages.size - 1]
+  if last.from == 0.0 && last.to == 0.0
+    return ConfigError.new("--stages ends in a pause, which sends nothing: end it with a stage that has a rate")
+  end
+  return ConfigError.new("--stages never sends a request: every stage is a pause") if slots <= 0.0
+  List.new(stages)
+end
+
+# The whole run: the end of its last stage.
+pub def total_ns(stages : List(Stage)) : Int64
+  stages[stages.size - 1].end_ns
+end
+
+# Requests the plan asks for over the whole run.
+pub def total_slots(stages : List(Stage)) : Float64
+  last = stages[stages.size - 1]
+  last.first_slot + last.count
+end
+
+# The requests asked for in the first *window_ns* of the run, as a real
+# number: what the schedule has made due by then.
+pub def asked_by(stages : List(Stage), window_ns : Int64) : Float64
+  asked = 0.0
+  stages.each do |stage|
+    break if window_ns <= stage.start_ns
+    asked = stage.first_slot + stage.asked_by(window_ns - stage.start_ns)
+  end
+  asked
+end
+
+# When request *k* (0, 1, 2, ...) is due, in nanoseconds from the start, or -1
+# when the plan asks for no more than k requests: the schedule has ended.
+pub def due_at_ns(stages : List(Stage), k : Int64) : Int64
+  slot = k.to_f
+  stages.each do |stage|
+    next if stage.count <= 0.0
+    next if slot >= stage.first_slot + stage.count
+    return stage.start_ns + stage.due_after_ns(slot - stage.first_slot)
+  end
+  -1_i64
+end
+
+# Which stage a moment of the run belongs to: the last one past the end.
+pub def stage_at(stages : List(Stage), offset_ns : Int64) : Int32
+  stages.size.times do |i|
+    return i if offset_ns < stages[i].end_ns
+  end
+  stages.size - 1
+end
+
+# `30s:100` for a held stage, `1m:100-500` for a ramp, as a report says it.
+pub def describe(stage : Stage) : String
+  rates = stage.from == stage.to ? rate_text(stage.from) : "#{rate_text(stage.from)}-#{rate_text(stage.to)}"
+  "#{rates}/s"
+end
+
+def rate_text(rate : Float64) : String
+  rate == rate.round ? rate.to_i64.to_s : sprintf("%g", rate)
+end
