@@ -139,12 +139,25 @@ since there was nothing to measure. The JSON report carries the same as
 
 ```yaml
 - name: Load test
-  run: |
+  uses: sdogruyol/iyl@v1
+  with:
+    url: http://localhost:3000/api
+    duration: 30s
+    rate: 500
+    max-p99: 250ms
+    baseline: perf/baseline.json
+    args: --fail-on-rate-miss
+```
+
+The Markdown report lands in the job's summary; the JSON report is the next
+run's baseline. [The action](github-action.md) has every input and output.
+Without it, the same run is
+
+```yaml
+- run: curl -fsSL https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/install.sh | sh
+- run: |
     iyl http://localhost:3000/api -d 30s -q 500 \
-      --max-p99 250 --fail-on-rate-miss \
+      --max-p99 250ms --fail-on-rate-miss \
       --baseline perf/baseline.json --save result.json \
       -o markdown >> "$GITHUB_STEP_SUMMARY"
 ```
-
-The Markdown report lands in the job's summary; `result.json` is the next
-run's baseline.

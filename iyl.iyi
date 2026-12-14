@@ -68,6 +68,8 @@ in Iyl::Plan::Plan
   File.write(save, to_json(plan, outcome, verdict) + "\n") if save.is_a?(String)
   junit = plan.junit_path
   File.write(junit, to_junit(plan, outcome, verdict)) if junit.is_a?(String)
+  markdown = plan.markdown_path
+  File.write(markdown, to_markdown(plan, outcome, verdict)) if markdown.is_a?(String)
   case plan.format
   when "json"     then puts to_json(plan, outcome, verdict)
   when "csv"      then print to_csv(plan, outcome, verdict)

@@ -71,6 +71,8 @@ jobs:
       - name: JUnit
         shell: bash
         run: |
+          bin/iyl http://127.0.0.1:3000/ -n 20 --no-progress --no-annotations -o quiet --markdown report.md
+          grep -q '^### ' report.md
           grep -q '<testsuites ' result.xml
           grep -q '</testsuites>' result.xml
           grep -q 'name="max-p99"' result.xml
@@ -136,3 +138,174 @@ jobs:
           status=0
           bin/iyl find-limit $url --stages 5s:10 -o quiet || status=$?
           test "$status" = 2
+
+  # The release machinery, on every push: the install scripts and the GitHub
+  # Action are run against a release laid out the way the release workflow
+  # lays one out, so what ships is tried before a tag exists to ship it. It
+  # builds iyl itself rather than waiting for the job above, so a slow runner
+  # of one platform holds up only that platform.
+  distribution:
+    env:
+      IYI_VERSION: "0.22.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell scripts
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning scripts/*.sh github-action/*.sh
+
+      - name: Action scripts
+        shell: bash
+        run: sh github-action/test.sh
+
+      - name: Install iyi (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install iyi (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/iyilang/iyi/master/install.ps1 | iex
+          "$env:LOCALAPPDATA\Programs\iyi\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build
+        shell: bash
+        run: mkdir build && iyi build --release -o build/iyl iyl.iyi
+
+      - name: Lay out a release
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux)   asset=iyl-linux-x86_64;       exe="" ;;
+            macOS)   asset=iyl-macos-arm64;        exe="" ;;
+            Windows) asset=iyl-windows-x86_64.exe; exe=.exe ;;
+          esac
+          mkdir release
+          cp "build/iyl$exe" "release/$asset"
+          chmod +x "release/$asset"
+          (cd release && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > SHA256SUMS)
+          cat release/SHA256SUMS
+          # The same URL for install.sh and install.ps1: curl and PowerShell both read it.
+          dir="$PWD/release"
+          if [ "$RUNNER_OS" = Windows ]; then url="file:///$(cygpath -m "$dir")"; else url="file://$dir"; fi
+          echo "IYL_RELEASE_URL=$url" >> "$GITHUB_ENV"
+          echo "IYL_EXE=$exe" >> "$GITHUB_ENV"
+
+      - name: install.sh
+        shell: bash
+        run: |
+          # Not onto the PATH of the steps after: the action's own install is tried below.
+          unset GITHUB_PATH
+          sh scripts/install.sh --version 1.0.0 --dir "$RUNNER_TEMP/sh-install"
+          test "$("$RUNNER_TEMP/sh-install/iyl$IYL_EXE" --version)" = "iyl 1.0.0"
+          # An upgrade over what is there.
+          sh scripts/install.sh --version 1.0.0 --dir "$RUNNER_TEMP/sh-install"
+          # A byte that is not the release's byte installs nothing.
+          cp -r release tampered
+          sed -i.bak 's/^./0/' tampered/SHA256SUMS
+          status=0
+          IYL_RELEASE_URL="${IYL_RELEASE_URL%/release}/tampered" sh scripts/install.sh --version 1.0.0 --dir "$RUNNER_TEMP/never" || status=$?
+          test "$status" = 1
+          test ! -e "$RUNNER_TEMP/never/iyl$IYL_EXE"
+
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:GITHUB_PATH = $null
+          $env:IYL_VERSION = "1.0.0"
+          ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\ps-install" -NoPathUpdate
+          if ((& "$env:RUNNER_TEMP\ps-install\iyl.exe" --version) -ne "iyl 1.0.0") { throw "wrong version" }
+          # An upgrade over what is there.
+          ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\ps-install" -NoPathUpdate
+          # A byte that is not the release's byte installs nothing.
+          Copy-Item -Recurse release tampered
+          (Get-Content tampered\SHA256SUMS) -replace '^.', '0' | Set-Content tampered\SHA256SUMS
+          $env:IYL_RELEASE_URL = (Resolve-Path tampered).Path
+          $refused = $false
+          try { ./scripts/install.ps1 -InstallDir "$env:RUNNER_TEMP\never" -NoPathUpdate } catch { $refused = $true }
+          if (-not $refused) { throw "a mismatched checksum was installed" }
+          if (Test-Path "$env:RUNNER_TEMP\never\iyl.exe") { throw "something was installed" }
+
+      - name: A target
+        shell: bash
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" -m http.server 8765 --bind 127.0.0.1 > /dev/null 2>&1 &
+          sleep 2
+
+      # `uses: ./` is the action as a workflow would pin it: it installs the
+      # release laid out above, runs iyl, and sets its outputs.
+      - name: The action
+        id: act
+        uses: ./
+        with:
+          version: "1.0.0"
+          url: http://127.0.0.1:8765/
+          requests: "100"
+          connections: "4"
+          max-p99: 1s
+          junit: iyl.xml
+          upload-artifact: iyl-report-${{ matrix.os }}
+          args: |
+            # free-form options, one a line
+            --no-color
+            --header X-From: the action
+      - name: The action's outputs
+        shell: bash
+        env:
+          OUT: ${{ toJSON(steps.act.outputs) }}
+        run: |
+          echo "$OUT"
+          test "${{ steps.act.outputs.exit-code }}" = 0
+          test "${{ steps.act.outputs.verdict }}" = passed
+          test "${{ steps.act.outputs.requests }}" = 100
+          test -n "${{ steps.act.outputs.p99-ms }}"
+          test -n "${{ steps.act.outputs.requests-per-second }}"
+          test -f "${{ steps.act.outputs.result-file }}"
+          test -f iyl.xml
+          # The action left iyl on the PATH for the steps after it.
+          test "$(iyl --version)" = "iyl 1.0.0"
+
+      - name: The action fails the step on a breached gate
+        id: breach
+        uses: ./
+        continue-on-error: true
+        with:
+          version: "1.0.0"
+          url: http://127.0.0.1:8765/
+          requests: "50"
+          max-p99: 1us
+          summary: "false"
+      - name: The breach is a failed step with exit code 1
+        shell: bash
+        run: |
+          test "${{ steps.breach.outcome }}" = failure
+          test "${{ steps.breach.outputs.exit-code }}" = 1
+          test "${{ steps.breach.outputs.verdict }}" = gate_breached
+
+      - name: The action finds a limit
+        id: limit
+        uses: ./
+        with:
+          version: "1.0.0"
+          command: find-limit
+          url: http://127.0.0.1:8765/
+          duration: 1s
+          connections: "4"
+          max-p99: 5s
+          args: |
+            --from 50
+            --to 100
+            --max-trials 2
+      - name: The limit is an output
+        shell: bash
+        run: test -n "${{ steps.limit.outputs.limit }}"

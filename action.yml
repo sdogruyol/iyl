@@ -1,0 +1,184 @@
+name: iyl
+description: Load-test an HTTP service in CI. Gates on honest latency, assertions on bodies, a report on the job summary.
+author: Serdar Doğruyol
+branding:
+  icon: activity
+  color: blue
+
+inputs:
+  url:
+    description: The URL to load, one a line for several. Optional when an iyl.toml names it.
+    required: false
+  command:
+    description: "`run` (the default) or `find-limit`, which searches for the highest rate that holds your gates."
+    required: false
+    default: run
+  config:
+    description: Path to an iyl.toml (default is the one in the working directory, if any).
+    required: false
+  profile:
+    description: A [profile.NAME] of the config file to apply.
+    required: false
+  duration:
+    description: How long to run, e.g. 30s, 2m (iyl's default is 10s).
+    required: false
+  requests:
+    description: Send this many requests in all.
+    required: false
+  connections:
+    description: Connections open at once (iyl's default is 10).
+    required: false
+  rate:
+    description: Requests a second across all connections; each request is then timed from its scheduled slot.
+    required: false
+  stages:
+    description: "A load that changes, e.g. 30s:100,1m:100-500,30s:0."
+    required: false
+  warmup:
+    description: Load without measuring first, e.g. 5s.
+    required: false
+  max-p95:
+    description: Fail the step when the p95 latency is over this (milliseconds, or a time with its unit, e.g. 120ms).
+    required: false
+  max-p99:
+    description: Fail the step when the p99 latency is over this (milliseconds, or a time with its unit, e.g. 250ms).
+    required: false
+  max-fail-rate:
+    description: Fail the step when more than this percent of requests fail.
+    required: false
+  min-rps:
+    description: Fail the step when throughput is under this.
+    required: false
+  baseline:
+    description: Fail the step when the run is slower than this earlier JSON report.
+    required: false
+  headers:
+    description: "Request headers, one `Name: value` a line."
+    required: false
+  assert-json:
+    description: "Assertions on a JSON body, one a line, e.g. `.status == ok`."
+    required: false
+  args:
+    description: >-
+      Any other iyl option, one a line; everything after the option's name is its value, with no quoting
+      (`--timeout 5s`, `--bearer TOKEN`). Lines starting with # are comments.
+    required: false
+  working-directory:
+    description: Where iyl runs, and where relative paths and iyl.toml are read from.
+    required: false
+    default: "."
+  version:
+    description: >-
+      The iyl release to install, e.g. 1.0.0. By default the one the action is pinned to
+      (`uses: sdogruyol/iyl@v1.0.0`), or the latest when it is pinned to `v1` or a branch.
+    required: false
+  result-file:
+    description: Where the JSON report is written, relative to the working directory.
+    required: false
+    default: iyl-result.json
+  junit:
+    description: Also write a JUnit XML report here, relative to the working directory.
+    required: false
+  summary:
+    description: Put the Markdown report on the job summary.
+    required: false
+    default: "true"
+  upload-artifact:
+    description: Upload the JSON (and JUnit) report as an artifact with this name. Empty uploads nothing.
+    required: false
+
+outputs:
+  exit-code:
+    description: "iyl's exit code: 0 passed, 1 a gate breached, 2 bad usage, 3 target unreachable."
+    value: ${{ steps.run.outputs.exit-code }}
+  verdict:
+    description: Why the run passed or failed, as iyl reports it (`passed`, ...).
+    value: ${{ steps.run.outputs.verdict }}
+  result-file:
+    description: The JSON report, relative to the working directory.
+    value: ${{ steps.run.outputs.result-file }}
+  requests:
+    description: Requests sent (run).
+    value: ${{ steps.run.outputs.requests }}
+  requests-per-second:
+    description: Throughput (run).
+    value: ${{ steps.run.outputs.requests-per-second }}
+  failure-rate-percent:
+    description: Failed requests, in percent (run).
+    value: ${{ steps.run.outputs.failure-rate-percent }}
+  p50-ms:
+    description: Median latency in milliseconds, measured from when each request was due (run).
+    value: ${{ steps.run.outputs.p50-ms }}
+  p95-ms:
+    description: p95 latency in milliseconds, measured from when each request was due (run).
+    value: ${{ steps.run.outputs.p95-ms }}
+  p99-ms:
+    description: p99 latency in milliseconds, measured from when each request was due (run).
+    value: ${{ steps.run.outputs.p99-ms }}
+  limit:
+    description: The highest rate a second that held the gates (find-limit).
+    value: ${{ steps.run.outputs.limit }}
+  status:
+    description: How the search ended (find-limit).
+    value: ${{ steps.run.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install iyl
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        # Windows hands the path over with backslashes, which bash would read as escapes.
+        action_path="$GITHUB_ACTION_PATH"
+        if command -v cygpath > /dev/null 2>&1; then action_path="$(cygpath -u "$action_path")"; fi
+        version="$(sh "$action_path/github-action/resolve-version.sh" "$INPUT_VERSION" "$ACTION_REF")"
+        # Already here at that version (a self-hosted runner, a cached image): nothing to fetch.
+        if [ -n "$version" ] && command -v iyl > /dev/null 2>&1 && [ "$(iyl --version 2>&1)" = "iyl $version" ]; then
+          echo "iyl $version is already installed"
+        else
+          IYL_VERSION="$version" sh "$action_path/scripts/install.sh"
+        fi
+
+    - name: Run iyl
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_DURATION: ${{ inputs.duration }}
+        INPUT_REQUESTS: ${{ inputs.requests }}
+        INPUT_CONNECTIONS: ${{ inputs.connections }}
+        INPUT_RATE: ${{ inputs.rate }}
+        INPUT_STAGES: ${{ inputs.stages }}
+        INPUT_WARMUP: ${{ inputs.warmup }}
+        INPUT_MAX_P95: ${{ inputs.max-p95 }}
+        INPUT_MAX_P99: ${{ inputs.max-p99 }}
+        INPUT_MAX_FAIL_RATE: ${{ inputs.max-fail-rate }}
+        INPUT_MIN_RPS: ${{ inputs.min-rps }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_HEADERS: ${{ inputs.headers }}
+        INPUT_ASSERT_JSON: ${{ inputs.assert-json }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_RESULT_FILE: ${{ inputs.result-file }}
+        INPUT_JUNIT: ${{ inputs.junit }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+      run: |
+        action_path="$GITHUB_ACTION_PATH"
+        if command -v cygpath > /dev/null 2>&1; then action_path="$(cygpath -u "$action_path")"; fi
+        sh "$action_path/github-action/run.sh"
+
+    - name: Upload the report
+      if: always() && inputs.upload-artifact != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.upload-artifact }}
+        path: |
+          ${{ inputs.working-directory }}/${{ inputs.result-file }}
+          ${{ inputs.junit != '' && format('{0}/{1}', inputs.working-directory, inputs.junit) || '' }}
+        if-no-files-found: ignore

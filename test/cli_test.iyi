@@ -135,6 +135,8 @@ end
 test "JUnit and annotations are asked for, or left to where the run is" do
   assert_eq "r.xml", plan(["http://h.test/", "--junit", "r.xml"]).junit_path
   assert_nil plan(["http://h.test/"]).junit_path
+  assert_eq "r.md", plan(["http://h.test/", "--markdown", "r.md"]).markdown_path
+  assert_nil plan(["http://h.test/"]).markdown_path
   assert_eq "junit", plan(["http://h.test/", "-o", "junit"]).format
   assert_nil plan(["http://h.test/"]).annotations
   assert_eq true, plan(["http://h.test/", "--annotations"]).annotations

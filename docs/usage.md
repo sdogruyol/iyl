@@ -59,6 +59,7 @@ iyl --urls-file urls.txt -d 30s -c 50 \
 | `-o, --output-format FMT` | `text`, `json`, `csv`, `markdown`, `junit` or `quiet` (`--json` for short) |
 | `--save PATH` | also write the JSON report to PATH |
 | `--junit PATH` | also write a [JUnit XML report](ci.md#junit-and-github-annotations) to PATH |
+| `--markdown PATH` | also write the Markdown report to PATH, for a job summary |
 | `--annotations`, `--no-annotations` | GitHub Actions [workflow commands](ci.md#junit-and-github-annotations) on stderr (default: when `GITHUB_ACTIONS` is `true`) |
 | `--timeline-interval TIME` | width of a slice of the report's [timeline](reports.md#timeline) (default `1s`, at least `100ms`) |
 | `--progress`, `--no-progress` | live line on stderr (default: when stderr is a terminal) |

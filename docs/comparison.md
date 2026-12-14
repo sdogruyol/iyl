@@ -34,7 +34,7 @@ tool's own flags or documentation is marked `-`. Corrections are welcome.
 | **Scriptable** (Lua) | - | - | ✅ |
 | **TLS verification skip** (`--insecure`) | none, by design | ✅ | - |
 | **Windows** | ✅ | ✅ | - |
-| **Prebuilt binaries** | - (built from source) | ✅ | distribution packages |
+| **Prebuilt binaries** | ✅ (static on Linux), Docker image, GitHub Action | ✅ | distribution packages |
 
 ## Which tool should I use?
 
