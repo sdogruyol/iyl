@@ -170,12 +170,58 @@ its unit (`1.5s`).
 | `--fail-on-error` | any request failed |
 | `--fail-on-transport-error` | any request got no HTTP answer |
 | `--fail-on-rate-miss` | the run attained less than 99% of `--rate` |
+| `--max-assertion-fail-rate PCT` | more than PCT percent of the answers judged broke an [assertion](#assertions); always evaluated when there are assertions, default 0 |
 | `--url-threshold 'PATTERN METRIC VALUE'` | METRIC, over the URLs containing PATTERN, breaches VALUE |
 | `--baseline PATH` | p50, p99 or throughput regressed more than `--max-regression` percent (default 10) against an earlier JSON report |
 
 A `--url-threshold` whose pattern matches none of the URLs under load is a
 usage error, so a renamed endpoint fails the build instead of quietly losing
 its gate.
+
+### Assertions
+
+A `200` that carries the wrong answer is a failure, and a load test that
+counts it as a success is measuring a fast error page. An assertion says what
+a body must hold; an answer that breaks one counts as failed, and the run
+fails unless the breaking stays within `--max-assertion-fail-rate` (default
+0: a single broken answer fails it).
+
+```sh
+iyl http://localhost:3000/orders/1 -d 30s -c 32 \
+  --assert-json '.status == ok' \
+  --assert-json '.items[0].price < 20' \
+  --assert-json '.error missing' \
+  --assert-body-not-contains 'Traceback'
+```
+
+| Flag | The body must |
+|---|---|
+| `--assert-json 'PATH OP [VALUE]'` | hold, at PATH, a value that satisfies OP; repeatable |
+| `--assert-body-contains TEXT` | hold TEXT; repeatable |
+| `--assert-body-not-contains TEXT` | not hold TEXT; repeatable |
+| `--assert-max-body BYTES` | (not an assertion) how much of a body is kept to be judged, default 1048576 |
+| `--max-assertion-fail-rate PCT` | (not an assertion) the share of judged answers that may break one, default 0 |
+
+A PATH is `.key`, `[index]` (negative counts from the end) and `["odd key"]`
+steps, with an optional leading `$`: `.data.items[0].name`. The operators are
+`==`, `!=`, `<`, `<=`, `>`, `>=` (numbers), `contains` (text in a string, or
+an element of an array), `exists` and `missing` (these two take no value). A
+VALUE is JSON when it reads as JSON (`5`, `true`, `null`, `"ok"`, `[1,2]`) and
+text when it does not (`ok`); write `"5"` to compare with the string `5`.
+
+- Only an answer whose status counted as a success is judged; a failed status
+  is already a failure, and its error page would only add noise. With `-L`, the
+  answer judged is the last one.
+- The body is read into a buffer of its own, up to `--assert-max-body`. A body
+  cut there still satisfies `--assert-body-contains` if the text is in what was
+  kept, but fails every JSON assertion, saying so.
+- Judging happens after the request's clock stops: assertions are never part of
+  a latency. They do cost the load generator CPU, so a run with them reaches a
+  lower rate (parsing JSON, about a fifth of the throughput against a tiny
+  body on one 16-thread loopback run; text assertions cost less).
+- Every assertion is listed in the report with how many answers it judged and
+  failed, and the first sentence it failed with: `got 3` for a value, `no value at
+  that path`, `the body is not JSON`.
 
 ### Exit codes
 
@@ -224,6 +270,7 @@ does not apply. All latencies are milliseconds.
 | `histogram` | ten bars, each the same ratio wide: start_ms, end_ms, count, percent |
 | `statuses` | per status: code, count, percent, success, avg_ms, p50_ms, p95_ms, p99_ms |
 | `transport_errors` | per kind: category, count, percent, one sample message |
+| `assertions` | with assertions: answers_judged, answers_failed, failure_rate_percent, max_failure_rate_percent, and per assertion its text, kind, evaluated, failed and one sample sentence; `null` otherwise |
 | `urls` | per URL with more than one URL (up to 1000): requests, responses, failures, rate and latencies; `null` otherwise |
 | `baseline` | with `--baseline`: the path, the allowed regression, and before/after/change for each metric compared |
 | `gates` | `passed`, and every gate `evaluated` and `breached`: name, scope, metric, comparator, limit, actual, passed |
@@ -237,8 +284,8 @@ A request whose kept connection the server had closed while idle is sent
 again once on a new one, when its method is idempotent, and is not counted
 as a failure.
 
-`-o csv` writes a header and one row: the summary and the latency
-percentiles, ready to be appended to a history file.
+`-o csv` writes a header and one row: the summary, the latency
+percentiles and the answers that broke an assertion, ready to be appended to a history file.
 
 ## How it works
 
@@ -305,6 +352,7 @@ TLS under a test CA (`test/fixtures`), and a proxy that tunnels.
 | `iyl/wire` | HTTP/1.1 over TCP and TLS: connect, send, parse, count |
 | `iyl/tally` | what a worker records |
 | `iyl/histogram` | log-bucketed latency histograms |
+| `iyl/check` | assertions on a body, read and judged |
 | `iyl/verdict` | gates, the baseline comparison, the exit code |
 | `iyl/report` | text, JSON, CSV and Markdown |
 | `iyl/duration` | `1h30m` and friends |

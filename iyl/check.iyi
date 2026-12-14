@@ -1,0 +1,307 @@
+@[Unsafe("a path is scanned byte by byte through its string's pointer; every index stays below the string's bytesize")]
+module iyl/check
+
+# Assertions on an answer's body: what a 200 has to say for the request to
+# have succeeded. A body is read once into a buffer (iyl/wire's BodySink) and
+# each assertion is judged against it; the verdict of one is nil when it held,
+# or the sentence that says what was found instead.
+
+import std/json::{JSON, Any}
+import std/list::{List}
+import std/text
+import iyl/fault::{ConfigError}
+
+# The most of a body that is kept to be judged, unless `--assert-max-body`
+# says otherwise.
+DEFAULT_MAX_BODY = 1_048_576
+
+# One step down a JSON document: an object's key, or an array's index.
+pub struct Step
+  getter key : String
+  getter index : Int32
+  # Whether it is the key that counts, not the index.
+  getter keyed : Bool
+
+  def initialize(@key : String, @index : Int32, @keyed : Bool)
+  end
+end
+
+# One thing a body must hold, read from the command line and never written
+# after: every worker judges its answers against the same ones.
+pub class Assertion
+  # `body-contains`, `body-not-contains` or `json`.
+  getter kind : String
+  # The flag and its value as written, to name it in a report.
+  getter label : String
+  # For the two body kinds: the text sought.
+  getter needle : String
+  # For `json`: where in the document, the operator, and what it is compared
+  # with. `expected_kind` is `null`, `bool`, `number`, `string` or `json`
+  # (an array or object, held as its canonical text in `expected_text`).
+  getter steps : List(Step)
+  getter op : String
+  getter expected_kind : String
+  getter expected_text : String
+  getter expected_number : Float64
+  getter expected_bool : Bool
+
+  def initialize(@kind : String, @label : String, @needle : String, @steps : List(Step), @op : String,
+                 @expected_kind : String, @expected_text : String, @expected_number : Float64, @expected_bool : Bool)
+  end
+end
+
+# Everything a run asserts: the assertions, how much of a body is kept for
+# them, and the share of the requests judged that may fail one (0 by default:
+# a single broken answer fails the run).
+pub class Checks
+  getter list : List(Assertion)
+  getter max_body : Int32
+  getter max_fail_rate : Float64
+
+  def initialize(@list : List(Assertion), @max_body : Int32, @max_fail_rate : Float64)
+  end
+
+  def self.none : Checks
+    Checks.new(List.new([] of Assertion), DEFAULT_MAX_BODY, 0.0)
+  end
+
+  def any? : Bool
+    !@list.empty?
+  end
+
+  # Each assertion's verdict on *body*, in order. *truncated* says the body
+  # was longer than `max_body` and only its start is here.
+  def evaluate(body : String, truncated : Bool) : Array(String | Nil)
+    verdicts = [] of String | Nil
+    doc = nil
+    @list.each do |a|
+      if a.kind == "json"
+        doc = open_document(body, truncated) if doc.nil?
+        found = doc
+        verdicts << (found.is_a?(String) ? found : check_json(a, found.as(Any)))
+      else
+        verdicts << check_body(a, body, truncated)
+      end
+    end
+    verdicts
+  end
+
+  # The body as a JSON document, or the sentence for why it is not one.
+  private def open_document(body : String, truncated : Bool) : Any | String
+    return "the body is longer than #{@max_body} bytes, so it was cut: raise --assert-max-body" if truncated
+    parsed = JSON.parse?(body)
+    parsed.is_a?(Any) ? parsed : "the body is not JSON"
+  end
+end
+
+# Whether a text is too long to print whole in a report.
+def clip(text : String) : String
+  text.bytesize > 100 ? text[0, 97] + "..." : text
+end
+
+pub def check_body(a : Assertion, body : String, truncated : Bool) : String | Nil
+  found = body.includes?(a.needle)
+  if a.kind == "body-contains"
+    return nil if found
+    return truncated ? "not found in the first #{body.bytesize} bytes, the rest was not kept" : "not found"
+  end
+  found ? "found" : nil
+end
+
+def describe(value : Any) : String
+  clip(JSON.to_json(value))
+end
+
+def same?(a : Assertion, value : Any) : Bool
+  case a.expected_kind
+  when "null"   then value.kind == "null"
+  when "bool"   then value.as_bool? == a.expected_bool && value.kind == "bool"
+  when "number" then (n = value.as_f?).is_a?(Float64) && n == a.expected_number
+  when "string" then value.as_s? == a.expected_text
+  else               JSON.to_json(value) == a.expected_text
+  end
+end
+
+# The value at the assertion's path, or nil when the document has none.
+def walk(root : Any, steps : List(Step)) : Any | Nil
+  here = root
+  steps.each do |step|
+    next_value = step.keyed ? here[step.key]? : here[step.index]?
+    return nil if next_value.nil?
+    here = next_value
+  end
+  here
+end
+
+pub def check_json(a : Assertion, root : Any) : String | Nil
+  value = walk(root, a.steps)
+  if value.nil?
+    return a.op == "missing" ? nil : "no value at that path"
+  end
+  case a.op
+  when "exists"  then nil
+  when "missing" then "a value is there: #{describe(value)}"
+  when "=="
+    same?(a, value) ? nil : "got #{describe(value)}"
+  when "!="
+    same?(a, value) ? "got #{describe(value)}, which it must not be" : nil
+  when "contains"
+    if text = value.as_s?
+      return nil if a.expected_kind == "string" && text.includes?(a.expected_text)
+      return "got #{describe(value)}"
+    end
+    items = value.as_a?
+    return "got #{describe(value)}, which holds nothing to look in" if items.nil?
+    items.any? { |item| same?(a, item) } ? nil : "got #{describe(value)}"
+  else
+    number = value.as_f?
+    return "got #{describe(value)}, which is not a number" if number.nil?
+    ordered(a.op, number, a.expected_number) ? nil : "got #{describe(value)}"
+  end
+end
+
+def ordered(op : String, actual : Float64, limit : Float64) : Bool
+  case op
+  when "<"  then actual < limit
+  when "<=" then actual <= limit
+  when ">"  then actual > limit
+  else           actual >= limit
+  end
+end
+
+# Where a JSON assertion's path ends: at the first space outside brackets and
+# quotes.
+def path_end(spec : String) : Int32
+  p = spec.to_unsafe
+  n = spec.bytesize
+  depth = 0
+  quote = 0_u8
+  i = 0
+  while i < n
+    b = p[i]
+    if quote != 0_u8
+      quote = 0_u8 if b == quote
+    elsif b == 34_u8 || b == 39_u8
+      quote = b
+    elsif b == 91_u8
+      depth += 1
+    elsif b == 93_u8
+      depth -= 1
+    elsif depth == 0 && (b == 32_u8 || b == 9_u8)
+      return i
+    end
+    i += 1
+  end
+  n
+end
+
+def bad_path(path : String, why : String) : ConfigError
+  ConfigError.new("--assert-json path '#{path}': #{why}. Write it as .data.items[0].name, or ['odd key']")
+end
+
+# `.a.b[2]["c d"]`, with a leading `$` or a bare first name accepted.
+pub def parse_path(path : String) : Array(Step) | ConfigError
+  steps = [] of Step
+  p = path.to_unsafe
+  n = path.bytesize
+  return steps if n == 0 || path == "." || path == "$"
+  i = n > 0 && p[0] == 36_u8 ? 1 : 0
+  first = true
+  while i < n
+    b = p[i]
+    if b == 91_u8
+      j = i + 1
+      return bad_path(path, "an unclosed [") if j >= n
+      if p[j] == 34_u8 || p[j] == 39_u8
+        quote = p[j]
+        k = j + 1
+        while k < n && p[k] != quote
+          k += 1
+        end
+        return bad_path(path, "an unclosed quote") if k >= n || k + 1 >= n || p[k + 1] != 93_u8
+        steps << Step.new(path[j + 1, k - j - 1], 0, true)
+        i = k + 2
+      else
+        k = j
+        while k < n && p[k] != 93_u8
+          k += 1
+        end
+        return bad_path(path, "an unclosed [") if k >= n
+        index = path[j, k - j].to_i?
+        return bad_path(path, "[#{path[j, k - j]}] is not an index or a quoted key") unless index.is_a?(Int32)
+        steps << Step.new("", index, false)
+        i = k + 1
+      end
+    else
+      i += 1 if b == 46_u8
+      return bad_path(path, "it does not start with . or [") if b != 46_u8 && !first
+      start = i
+      while i < n && p[i] != 46_u8 && p[i] != 91_u8
+        i += 1
+      end
+      return bad_path(path, "a key is empty") if i == start
+      steps << Step.new(path[start, i - start], 0, true)
+    end
+    first = false
+  end
+  steps
+end
+
+OPERATORS = ["exists", "missing", "==", "!=", "<", "<=", ">", ">=", "contains"]
+
+# `PATH OP [VALUE]`: `.status == ok`, `.items[0].price < 20`, `.error missing`.
+# A value is JSON when it reads as JSON (`5`, `true`, `"ok"`, `[1]`), and
+# plain text when it does not (`ok`).
+pub def parse_json_assertion(spec : String) : Assertion | ConfigError
+  text = spec.strip
+  stop = path_end(text)
+  path = text[0, stop]
+  rest = text[stop, text.bytesize - stop].strip
+  usage = "--assert-json '#{spec}' must be 'PATH OPERATOR [VALUE]', the operator one of #{OPERATORS.join(" ")}"
+  return ConfigError.new(usage) if rest.empty?
+  gap = path_end(rest)
+  op = rest[0, gap]
+  return ConfigError.new(usage) unless OPERATORS.includes?(op)
+  value = rest[gap, rest.bytesize - gap].strip
+  steps = parse_path(path)!
+  label = "--assert-json " + spec.strip
+  if op == "exists" || op == "missing"
+    return ConfigError.new("--assert-json '#{spec}': #{op} takes no value") unless value.empty?
+    return Assertion.new("json", label, "", List.new(steps), op, "null", "", 0.0, false)
+  end
+  return ConfigError.new("--assert-json '#{spec}': #{op} needs a value to compare with") if value.empty?
+  parsed = JSON.parse?(value)
+  kind = "string"
+  expected = value
+  number = 0.0
+  flag = false
+  if parsed.is_a?(Any)
+    case parsed.kind
+    when "null"
+      kind = "null"
+      expected = "null"
+    when "bool"
+      kind = "bool"
+      flag = parsed.as_bool
+      expected = flag.to_s
+    when "integer", "float"
+      kind = "number"
+      number = parsed.as_f
+    when "string"
+      expected = parsed.as_s
+    else
+      kind = "json"
+      expected = JSON.to_json(parsed)
+    end
+  end
+  if ["<", "<=", ">", ">="].includes?(op) && kind != "number"
+    return ConfigError.new("--assert-json '#{spec}': #{op} compares numbers, and '#{value}' is not one")
+  end
+  Assertion.new("json", label, "", List.new(steps), op, kind, expected, number, flag)
+end
+
+pub def body_assertion(kind : String, needle : String) : Assertion | ConfigError
+  flag = kind == "body-contains" ? "--assert-body-contains" : "--assert-body-not-contains"
+  return ConfigError.new("#{flag} needs a text to look for") if needle.empty?
+  Assertion.new(kind, "#{flag} #{needle}", needle, List.new([] of Step), "", "string", needle, 0.0, false)
+end

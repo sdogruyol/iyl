@@ -4,6 +4,7 @@ import std/list::{List}
 import std/base64::{Base64}
 import std/text
 import iyl/target::{Target}
+import iyl/check::{Checks}
 
 pub def version : String
   "1.0.0"
@@ -81,6 +82,8 @@ pub class Plan
   getter baseline_path : String | Nil
   getter baseline_text : String | Nil
   getter max_regression : Float64
+  # What the answers' bodies must hold, and how many may fail it.
+  getter checks : Checks
 
   def initialize(@targets : List(Prepared), @method : String, @body : String, @headers : List(Tuple(String, String)),
                  @connections : Int32, @workers : Int32, @requests : Int64, @duration_ns : Int64, @warmup_ns : Int64,
@@ -89,7 +92,7 @@ pub class Plan
                  @cacert : String | Nil, @random_path : Bool, @success : List(Tuple(Int32, Int32)), @success_text : String,
                  @format : String, @save_path : String | Nil, @progress : Bool, @color : Bool, @latency_correction : Bool,
                  @gates : List(Gate), @fail_on_error : Bool, @fail_on_transport_error : Bool, @fail_on_rate_miss : Bool,
-                 @baseline_path : String | Nil, @baseline_text : String | Nil, @max_regression : Float64)
+                 @baseline_path : String | Nil, @baseline_text : String | Nil, @max_regression : Float64, @checks : Checks)
   end
 
   def success?(status : Int32) : Bool

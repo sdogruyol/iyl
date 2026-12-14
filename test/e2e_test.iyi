@@ -29,6 +29,10 @@ def answer(req : Request, seen : Seen) : Response
     Response.new(200, "slow")
   elsif path == "/redirect"
     Response.new(302, "", {"Location" => "/ok"})
+  elsif path == "/json"
+    Response.new(200, %({"status":"ok","n":3,"items":[{"id":1},{"id":2}]}))
+  elsif path == "/json-chunked"
+    Response.stream(200) { |w| ["{\"status\":", "\"ok\",\"pad\":\"", "p" * 20000, "\"}"].each { |piece| w.write(piece) } }
   elsif path == "/chunked"
     Response.stream(200) { |w| 3.times { w.write("z" * 700) } }
   else
@@ -212,6 +216,80 @@ group do |g|
       assert to_text(plan, later, judged).includes?("Against baseline")
       assert to_markdown(plan, later, judged).includes?("| Against baseline |")
       assert_eq 2, to_csv(plan, later, judged).lines.size
+    end
+
+    test "answers that hold every assertion pass, each judged" do
+      plan, outcome, verdict = load(["#{base}/json", "-n", "30", "-c", "3", "--assert-json", ".status == ok",
+                                     "--assert-json", ".items[1].id == 2", "--assert-body-contains", "\"n\":3",
+                                     "--assert-body-not-contains", "error"])
+      t = outcome.tally
+      assert_eq 30_i64, t.ok
+      assert_eq 30_i64, t.check_requests
+      assert_eq 0_i64, t.check_failed
+      assert t.checks.all? { |c| c.evaluated == 30_i64 && c.failed == 0_i64 }
+      assert_eq 0, verdict.exit_code
+      assert_eq "max-assertion-fail-rate", verdict.gates.last.name
+    end
+
+    test "a 200 that says the wrong thing is a failed request, and the run fails" do
+      plan, outcome, verdict = load(["#{base}/json", "-n", "20", "-c", "2", "--assert-json", ".n > 5",
+                                     "--assert-json", ".status == ok"])
+      t = outcome.tally
+      assert_eq 20_i64, t.responses
+      assert_eq 20_i64, t.failed
+      assert_eq 0_i64, t.ok
+      assert_eq 20_i64, t.check_failed
+      assert_eq 20_i64, t.checks[0].failed
+      assert_eq 0_i64, t.checks[1].failed
+      assert_eq "got 3", t.checks[0].sample
+      assert_eq 1, verdict.exit_code
+      assert_eq "assertion_failure_rate_percent", verdict.breached.first.metric
+      report = JSON.parse(to_json(plan, outcome, verdict))
+      assert_eq 20_i64, report["assertions"]["answers_failed"].as_i64
+      assert_eq "--assert-json .n > 5", report["assertions"]["checks"][0]["assertion"].as_s
+      assert_eq "got 3", report["assertions"]["checks"][0]["sample"].as_s
+      assert report["assertions"]["checks"][1]["sample"].raw.nil?
+      text = to_text(plan, outcome, verdict)
+      assert text.includes?("✘ --assert-json .n > 5")
+      assert to_markdown(plan, outcome, verdict).includes?("| `--assert-json .n > 5` | 20 | 20 | got 3 |")
+      assert to_csv(plan, outcome, verdict).lines.first.ends_with?("assertion_failed_answers")
+    end
+
+    test "a tolerated share of broken answers lets the run pass" do
+      _, outcome, verdict = load(["#{base}/json", "-n", "10", "--assert-body-contains", "absent", "--max-assertion-fail-rate", "100"])
+      assert_eq 10_i64, outcome.tally.check_failed
+      assert_eq 0, verdict.exit_code
+    end
+
+    test "a status that already failed is not judged again" do
+      _, outcome, _ = load(["#{base}/status/500", "-n", "10", "--assert-body-contains", "x"])
+      assert_eq 10_i64, outcome.tally.failed
+      assert_eq 0_i64, outcome.tally.check_requests
+    end
+
+    test "a redirect's final answer is the one judged" do
+      _, outcome, verdict = load(["#{base}/redirect", "-n", "6", "-c", "1", "-L", "--assert-body-contains", "hello"])
+      assert_eq 6_i64, outcome.tally.check_requests
+      assert_eq 0_i64, outcome.tally.check_failed
+      assert_eq 0, verdict.exit_code
+    end
+
+    test "a body past --assert-max-body fails a JSON assertion and says why" do
+      _, outcome, verdict = load(["#{base}/json-chunked", "-n", "3", "-c", "1", "--assert-json", ".status == ok",
+                                  "--assert-max-body", "1000"])
+      assert_eq 3_i64, outcome.tally.check_failed
+      assert outcome.tally.checks[0].sample.includes?("--assert-max-body")
+      assert_eq 1, verdict.exit_code
+      _, whole, ok = load(["#{base}/json-chunked", "-n", "3", "-c", "1", "--assert-json", ".status == ok"])
+      assert_eq 0_i64, whole.tally.check_failed
+      assert_eq 0, ok.exit_code
+    end
+
+    test "a run without assertions reports none" do
+      plan, outcome, verdict = load(["#{base}/ok", "-n", "5"])
+      json = JSON.parse(to_json(plan, outcome, verdict))
+      assert json["assertions"].raw.nil?
+      assert_eq 0_i64, outcome.tally.check_requests
     end
 
     stop.send(0)

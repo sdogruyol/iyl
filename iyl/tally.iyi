@@ -41,6 +41,33 @@ pub class FaultTally
   end
 end
 
+# One assertion's record: the answers it judged, those that broke it, and
+# one sentence kept to show.
+pub class CheckTally
+  getter evaluated : Int64
+  getter failed : Int64
+  getter sample : String
+
+  def initialize
+    @evaluated = 0_i64
+    @failed = 0_i64
+    @sample = ""
+  end
+
+  def add(verdict : String | Nil) : Nil
+    @evaluated += 1
+    return if verdict.nil?
+    @failed += 1
+    @sample = verdict if @sample.empty?
+  end
+
+  def merge(other : CheckTally) : Nil
+    @evaluated += other.evaluated
+    @failed += other.failed
+    @sample = other.sample if @sample.empty?
+  end
+end
+
 # One URL's share of the run.
 pub class UrlTally
   getter requests : Int64
@@ -120,8 +147,12 @@ pub class Tally
   getter statuses : Hash(Int32, StatusTally)
   getter fault_kinds : Hash(String, FaultTally)
   getter urls : Array(UrlTally)
+  # Answers the assertions were run on, and those that broke at least one.
+  getter check_requests : Int64
+  getter check_failed : Int64
+  getter checks : Array(CheckTally)
 
-  def initialize(url_count : Int32)
+  def initialize(url_count : Int32, check_count : Int32 = 0)
     @requests = 0_i64
     @responses = 0_i64
     @ok = 0_i64
@@ -144,6 +175,10 @@ pub class Tally
     @fault_kinds = {} of String => FaultTally
     @urls = [] of UrlTally
     url_count.times { @urls << UrlTally.new }
+    @check_requests = 0_i64
+    @check_failed = 0_i64
+    @checks = [] of CheckTally
+    check_count.times { @checks << CheckTally.new }
   end
 
   def ms(ns : Int64) : Float64
@@ -194,6 +229,17 @@ pub class Tally
     span(start_ns, end_ns)
   end
 
+  # The assertions' verdicts on one answer, in the order they were given.
+  def checked(verdicts : Array(String | Nil)) : Nil
+    @check_requests += 1
+    broke = false
+    verdicts.each_with_index do |verdict, i|
+      @checks[i].add(verdict)
+      broke = true unless verdict.nil?
+    end
+    @check_failed += 1 if broke
+  end
+
   # A request that got no HTTP answer.
   def fault(url : Int32, start_ns : Int64, end_ns : Int64, category : String, detail : String) : Nil
     @requests += 1
@@ -235,5 +281,8 @@ pub class Tally
       end
     end
     other.urls.each_with_index { |u, i| @urls[i].merge(u) if i < @urls.size }
+    @check_requests += other.check_requests
+    @check_failed += other.check_failed
+    other.checks.each_with_index { |c, i| @checks[i].merge(c) if i < @checks.size }
   end
 end

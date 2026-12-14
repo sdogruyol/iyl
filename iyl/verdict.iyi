@@ -166,6 +166,11 @@ pub def judge(plan : Plan, outcome : Outcome) : Verdict
   if plan.fail_on_error
     results << GateResult.new("fail-on-error", "global", "failed_requests", "<=", 0.0, (t.failed + t.faults).to_f)
   end
+  if plan.checks.any?
+    judged = t.check_requests
+    share = judged > 0 ? t.check_failed.to_f * 100.0 / judged.to_f : 0.0
+    results << GateResult.new("max-assertion-fail-rate", "global", "assertion_failure_rate_percent", "<=", plan.checks.max_fail_rate, share)
+  end
   if plan.fail_on_transport_error
     results << GateResult.new("fail-on-transport-error", "global", "transport_errors", "<=", 0.0, t.faults.to_f)
   end

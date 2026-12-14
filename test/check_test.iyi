@@ -1,0 +1,113 @@
+module test/check_test
+
+import std/json::{JSON, Any}
+import std/list::{List}
+import iyl/check::{Checks, Assertion, parse_json_assertion, body_assertion, parse_path, check_json, check_body}
+import iyl/fault::{ConfigError}
+
+DOC = JSON.parse(%({"status":"ok","n":3,"ratio":0.5,"live":true,"gone":null,"tags":["a","b"],"user":{"name":"ada","odd key":7},"items":[{"id":1},{"id":2}]}))
+
+def assertion(spec : String) : Assertion
+  got = parse_json_assertion(spec)
+  raise "not an assertion: #{got.inspect}" unless got.is_a?(Assertion)
+  got
+end
+
+def refusal(spec : String) : String
+  got = parse_json_assertion(spec)
+  raise "not refused: #{spec}" unless got.is_a?(ConfigError)
+  got.message
+end
+
+def verdict(spec : String) : String | Nil
+  check_json(assertion(spec), DOC)
+end
+
+test "a path reads keys, indexes, quoted keys and a leading dollar" do
+  assert_eq nil, verdict(".user.name == ada")
+  assert_eq nil, verdict("$.user.name == ada")
+  assert_eq nil, verdict("user.name == ada")
+  assert_eq nil, verdict(".items[1].id == 2")
+  assert_eq nil, verdict(".items[-1].id == 2")
+  assert_eq nil, verdict(".user[\"odd key\"] == 7")
+  assert_eq nil, verdict(".tags[0] == a")
+end
+
+test "the root is a path of its own" do
+  assert_eq 0, parse_path(".").as(Array(Iyl::Check::Step)).size
+  assert_eq nil, verdict(". exists")
+end
+
+test "a value is JSON when it reads as JSON and text when it does not" do
+  assert_eq nil, verdict(".status == ok")
+  assert_eq nil, verdict(".status == \"ok\"")
+  assert_eq nil, verdict(".n == 3")
+  assert_eq nil, verdict(".n == 3.0")
+  assert_eq nil, verdict(".live == true")
+  assert_eq nil, verdict(".gone == null")
+  assert_eq nil, verdict(".tags == [\"a\",\"b\"]")
+  assert_eq nil, verdict(".user == {\"name\":\"ada\",\"odd key\":7}")
+  assert_eq "got \"ok\"", verdict(".status == \"fail\"")
+  assert_eq "got 3", verdict(".n == \"3\"")
+end
+
+test "!=, ordering and contains" do
+  assert_eq nil, verdict(".status != fail")
+  assert_eq "got \"ok\", which it must not be", verdict(".status != ok")
+  assert_eq nil, verdict(".n >= 3")
+  assert_eq nil, verdict(".n < 4")
+  assert_eq "got 3", verdict(".n > 3")
+  assert_eq nil, verdict(".ratio <= 0.5")
+  assert_eq "got \"ok\", which is not a number", verdict(".status < 5")
+  assert_eq nil, verdict(".status contains k")
+  assert_eq nil, verdict(".tags contains b")
+  assert_eq "got [\"a\",\"b\"]", verdict(".tags contains c")
+  assert_eq "got 3, which holds nothing to look in", verdict(".n contains 3")
+end
+
+test "exists counts a null and missing wants nothing there" do
+  assert_eq nil, verdict(".gone exists")
+  assert_eq nil, verdict(".nope missing")
+  assert_eq "no value at that path", verdict(".nope exists")
+  assert_eq "no value at that path", verdict(".nope == 1")
+  assert_eq "a value is there: null", verdict(".gone missing")
+  assert_eq "no value at that path", verdict(".items[5].id == 1")
+  assert_eq "no value at that path", verdict(".n.deeper == 1")
+end
+
+test "a malformed assertion is refused with what to write" do
+  assert refusal(".a").includes?("PATH OPERATOR")
+  assert refusal(".a ~= 1").includes?("PATH OPERATOR")
+  assert refusal(".a == ").includes?("needs a value")
+  assert refusal(".a exists yes").includes?("takes no value")
+  assert refusal(".a < ten").includes?("compares numbers")
+  assert refusal(".a[ == 1").includes?("PATH OPERATOR")
+  assert refusal(".a[] == 1").includes?("not an index")
+  assert refusal(".a[x] == 1").includes?("not an index")
+  assert refusal(".a..b == 1").includes?("empty")
+  assert refusal("..a == 1").includes?("empty")
+end
+
+test "body assertions look for text, and say when the body was cut" do
+  has = body_assertion("body-contains", "hello").as(Assertion)
+  lacks = body_assertion("body-not-contains", "error").as(Assertion)
+  assert_eq nil, check_body(has, "oh hello there", false)
+  assert_eq "not found", check_body(has, "oh hi", false)
+  assert_eq "not found in the first 5 bytes, the rest was not kept", check_body(has, "oh hi", true)
+  assert_eq nil, check_body(lacks, "all fine", false)
+  assert_eq "found", check_body(lacks, "an error", false)
+  assert body_assertion("body-contains", "").is_a?(ConfigError)
+end
+
+test "a run's assertions are judged together, the document parsed once" do
+  list = [assertion(".status == ok"), body_assertion("body-contains", "ada").as(Assertion), assertion(".n > 5")]
+  checks = Checks.new(List.new(list), 1000, 0.0)
+  body = %({"status":"ok","n":3,"who":"ada"})
+  assert_eq [nil, nil, "got 3"] of String | Nil, checks.evaluate(body, false)
+end
+
+test "a body that is not JSON, or was cut, fails every JSON assertion with the reason" do
+  checks = Checks.new(List.new([assertion(".a exists")]), 10, 0.0)
+  assert_eq ["the body is not JSON"] of String | Nil, checks.evaluate("<html>", false)
+  assert_eq ["the body is longer than 10 bytes, so it was cut: raise --assert-max-body"] of String | Nil, checks.evaluate("{\"a\":", true)
+end
