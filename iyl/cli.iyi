@@ -44,7 +44,7 @@ def valued : Array(String)
    "--max-p50", "--max-p75", "--max-p90", "--max-p95", "--max-p99", "--max-p999",
    "--max-avg", "--max-latency", "--min-rps", "--max-fail-rate",
    "--assert-body-contains", "--assert-body-not-contains", "--assert-json", "--assert-max-body",
-   "--max-assertion-fail-rate"]
+   "--max-assertion-fail-rate", "--timeline-interval"]
 end
 
 # Flags that stand alone.
@@ -194,6 +194,7 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   assert_max_body = Checks.none.max_body
   assert_fail_rate = 0.0
   assert_option : String | Nil = nil
+  timeline_ns = 1_000_000_000_i64
 
   i = 0
   while i < args.size
@@ -344,6 +345,9 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
       return ConfigError.new("#{flag} needs a percentage from 0 to 100, got '#{v}'") unless n.is_a?(Float64) && n >= 0.0 && n <= 100.0
       assert_fail_rate = n
       assert_option = flag
+    when "--timeline-interval"
+      timeline_ns = parse_duration(v, flag)!
+      return ConfigError.new("#{flag} must be at least 100ms") if timeline_ns < 100_000_000_i64
     when "--baseline" then baseline_path = v
     when "--max-regression"
       n = v.strip.chomp("%").to_f?
@@ -435,7 +439,7 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     rate, timeout_ms, request_timeout_ns, keepalive, follow, max_redirects, proxy, proxy_auth, cacert, random_path,
     success, success_text, format, save_path, progress, color && format == "text", correction, List.new(gates),
     fail_on_error, fail_on_transport, fail_on_rate_miss, baseline_path, baseline_text, max_regression,
-    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate))
+    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate), timeline_ns)
 end
 
 pub def usage : String
@@ -481,6 +485,8 @@ pub def usage : String
     -o, --output-format FMT     text, json, csv, markdown or quiet (default text)
         --json                  same as --output-format json
         --save PATH             also write the JSON report to PATH
+        --timeline-interval TIME
+                                width of a slice of the report's timeline (default 1s, at least 100ms)
         --progress, --no-progress
                                 live progress on stderr (default: when stderr is a terminal)
         --no-color              plain text (also when NO_COLOR is set)

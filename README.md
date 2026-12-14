@@ -101,6 +101,7 @@ iyl --urls-file urls.txt -d 30s -c 50 \
 |---|---|
 | `-o, --output-format FMT` | `text`, `json`, `csv`, `markdown` or `quiet` (`--json` for short) |
 | `--save PATH` | also write the JSON report to PATH |
+| `--timeline-interval TIME` | width of a slice of the report's [timeline](#timeline) (default `1s`, at least `100ms`) |
 | `--progress`, `--no-progress` | live line on stderr (default: when stderr is a terminal) |
 | `--no-color` | plain text; `NO_COLOR` does the same |
 
@@ -152,6 +153,28 @@ The service p99 of 204 ms is true and would have passed a 300 ms gate; it is
 also not what anyone experienced. Latency gates read the corrected numbers
 whenever `--rate` is set; `--latency-correction off` makes them read service
 time. Without `--rate` there is no schedule, and the two are the same.
+
+## Timeline
+
+A run's numbers are one number each, and a stall is a thing that happens at
+a moment. The report also keeps the run a slice at a time (one second, or
+`--timeline-interval`), every request in the slice its answer ended in:
+
+```text
+Timeline  1s a cell, 13 cells
+  req/s ▇████████████  peak 10.0
+  p99   ▂▂▃▃▄▄▅▅▆▆▇▇█  worst 6.56s (corrected)
+```
+
+That is a target that takes 100 ms a request, asked for 20 a second on one
+connection: it answers 10 a second all along while the corrected p99 climbs,
+second after second, with the backlog. A dot in the first line would be a
+slice in which nothing was answered.
+
+The JSON report's [`timeline`](#reports) holds the slices themselves, empty
+ones included, with the corrected p99 under `--rate`; a slice's
+`requests_per_second` is its requests over the interval. A run keeps at most 3,600 slices; answers past
+the last are counted in it, and `capped` says so.
 
 ## In CI
 
@@ -271,6 +294,7 @@ does not apply. All latencies are milliseconds.
 | `statuses` | per status: code, count, percent, success, avg_ms, p50_ms, p95_ms, p99_ms |
 | `transport_errors` | per kind: category, count, percent, one sample message |
 | `assertions` | with assertions: answers_judged, answers_failed, failure_rate_percent, max_failure_rate_percent, and per assertion its text, kind, evaluated, failed and one sample sentence; `null` otherwise |
+| `timeline` | the run a slice at a time: interval_seconds, capped, and per slice start_seconds, requests, requests_per_second, failed, transport_errors, p50_ms, p99_ms and corrected_p99_ms (the last only under `--rate`); a slice with no answer has null latencies |
 | `urls` | per URL with more than one URL (up to 1000): requests, responses, failures, rate and latencies; `null` otherwise |
 | `baseline` | with `--baseline`: the path, the allowed regression, and before/after/change for each metric compared |
 | `gates` | `passed`, and every gate `evaluated` and `breached`: name, scope, metric, comparator, limit, actual, passed |

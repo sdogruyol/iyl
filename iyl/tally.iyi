@@ -1,6 +1,7 @@
 module iyl/tally
 
 import iyl/histogram::{Histogram}
+import iyl/timeline::{Timeline}
 
 # Responses of one status: how many, and how long they took.
 pub class StatusTally
@@ -151,8 +152,10 @@ pub class Tally
   getter check_requests : Int64
   getter check_failed : Int64
   getter checks : Array(CheckTally)
+  # The requests again, by when they ended.
+  getter timeline : Timeline
 
-  def initialize(url_count : Int32, check_count : Int32 = 0)
+  def initialize(url_count : Int32, check_count : Int32, origin_ns : Int64, slice_ns : Int64)
     @requests = 0_i64
     @responses = 0_i64
     @ok = 0_i64
@@ -179,6 +182,7 @@ pub class Tally
     @check_failed = 0_i64
     @checks = [] of CheckTally
     check_count.times { @checks << CheckTally.new }
+    @timeline = Timeline.new(origin_ns, slice_ns)
   end
 
   def ms(ns : Int64) : Float64
@@ -226,6 +230,7 @@ pub class Tally
     @ttfb.record(ms(first_byte_ns - start_ns))
     (@statuses[status] ||= StatusTally.new).add(service)
     @urls[url].response(ok, service, ms(end_ns - scheduled_ns)) unless @urls.empty?
+    @timeline.answer(end_ns, ok, service, ms(end_ns - scheduled_ns))
     span(start_ns, end_ns)
   end
 
@@ -246,6 +251,7 @@ pub class Tally
     @faults += 1
     (@fault_kinds[category] ||= FaultTally.new(detail)).add
     @urls[url].fault unless @urls.empty?
+    @timeline.fault(end_ns)
     span(start_ns, end_ns)
   end
 
@@ -284,5 +290,6 @@ pub class Tally
     @check_requests += other.check_requests
     @check_failed += other.check_failed
     other.checks.each_with_index { |c, i| @checks[i].merge(c) if i < @checks.size }
+    @timeline.merge(other.timeline)
   end
 end

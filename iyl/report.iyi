@@ -6,6 +6,7 @@ import std/text
 import iyl/plan::{Plan, version}
 import iyl/engine::{Outcome}
 import iyl/tally::{Tally, StatusTally, FaultTally, UrlTally}
+import iyl/timeline::{Slice}
 import iyl/histogram::{Histogram, Bin}
 import iyl/verdict::{Verdict, GateResult, Delta, requests_per_second, failure_percent}
 import iyl/duration::{format_duration}
@@ -95,6 +96,36 @@ def phase_object(json : Builder, h : Histogram) : Nil
     json.field("p50", round3(h.percentile(50.0)))
     json.field("p95", round3(h.percentile(95.0)))
     json.field("p99", round3(h.percentile(99.0)))
+  end
+end
+
+# The run a slice at a time, empty slices included: a stall is a row of zeros.
+def timeline_object(json : Builder, plan : Plan, outcome : Outcome) : Nil
+  tl = outcome.tally.timeline
+  elapsed_ns = outcome.end_ns - outcome.start_ns
+  json.field("timeline") do
+    json.object do
+      json.field("interval_seconds", tl.width_ns.to_f / 1_000_000_000.0)
+      json.field("capped", tl.capped)
+      json.field("slices") do
+        json.array do
+          tl.count_for(elapsed_ns).times do |i|
+            s = i < tl.slices.size ? tl.slices[i] : Slice.new
+            begin_ns = i.to_i64 * tl.width_ns
+            json.object do
+              json.field("start_seconds", round3(begin_ns.to_f / 1_000_000_000.0))
+              json.field("requests", s.requests)
+              json.field("requests_per_second", round3(s.requests.to_f * 1_000_000_000.0 / tl.width_ns.to_f))
+              json.field("failed", s.failed)
+              json.field("transport_errors", s.faults)
+              s.answers > 0 ? json.field("p50_ms", round3(s.latency.percentile(50.0))) : json.field("p50_ms", nil)
+              s.answers > 0 ? json.field("p99_ms", round3(s.latency.percentile(99.0))) : json.field("p99_ms", nil)
+              s.answers > 0 && plan.rate > 0.0 ? json.field("corrected_p99_ms", round3(s.corrected.percentile(99.0))) : json.field("corrected_p99_ms", nil)
+            end
+          end
+        end
+      end
+    end
   end
 end
 
@@ -275,6 +306,7 @@ pub def to_json(plan : Plan, outcome : Outcome, verdict : Verdict) : String
       else
         json.field("assertions", nil)
       end
+      timeline_object(json, plan, outcome)
       if t.urls.empty?
         json.field("urls", nil)
       else
@@ -424,6 +456,65 @@ def bar(share : Float64, width : Int32) : String
   "█" * full
 end
 
+BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+# One block a value tall against the tallest, and a dot where nothing happened.
+def sparkline(values : Array(Float64), gaps : Array(Bool)) : String
+  top = 0.0
+  values.each_with_index { |v, i| top = v if !gaps[i] && v > top }
+  String.build do |io|
+    values.each_with_index do |v, i|
+      if gaps[i]
+        io << "·"
+      else
+        level = top > 0.0 ? (v / top * 7.0).round.to_i32 : 0
+        level = 0 if level < 0
+        level = 7 if level > 7
+        io << BLOCKS[level]
+      end
+    end
+  end
+end
+
+# The timeline in two lines, throughput and tail latency, at most 60 cells
+# wide: a stall is a run of dots in the first and a spike in the second.
+# Empty for a run too short to have a shape.
+def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
+  tl = outcome.tally.timeline
+  elapsed_ns = outcome.end_ns - outcome.start_ns
+  count = tl.count_for(elapsed_ns)
+  return "" if count < 3
+  group = (count + 59) // 60
+  cells = (count + group - 1) // group
+  rates = [] of Float64
+  tails = [] of Float64
+  gaps = [] of Bool
+  cells.times do |c|
+    requests = 0_i64
+    worst = 0.0
+    group.times do |k|
+      i = c * group + k
+      break if i >= count
+      s = i < tl.slices.size ? tl.slices[i] : Slice.new
+      requests += s.requests
+      if s.answers > 0
+        v = (plan.rate > 0.0 ? s.corrected : s.latency).percentile(99.0)
+        worst = v if v > worst
+      end
+    end
+    rates << requests.to_f * 1_000_000_000.0 / (tl.width_ns * group.to_i64).to_f
+    tails << worst
+    gaps << (requests == 0)
+  end
+  peak = rates.max
+  slowest = tails.max
+  String.build do |io|
+    io << p.bold("Timeline") << p.dim("  #{format_duration(tl.width_ns * group.to_i64)} a cell, #{cells} cells") << "\n"
+    io << "  req/s " << p.cyan(sparkline(rates, gaps)) << "  " << p.dim("peak #{decimal(peak)}") << "\n"
+    io << "  p99   " << p.cyan(sparkline(tails, gaps)) << "  " << p.dim("worst #{ms_text(slowest)}#{plan.rate > 0.0 ? " (corrected)" : ""}") << "\n\n"
+  end
+end
+
 def gate_line(g : GateResult, p : Paint) : String
   mark = g.passed ? p.green("✔") : p.red("✘")
   latency = g.metric.includes?("p") && !g.metric.includes?("per_second") && !g.metric.includes?("percent") || g.metric.ends_with?("avg") || g.metric.ends_with?("max")
@@ -514,6 +605,8 @@ pub def to_text(plan : Plan, outcome : Outcome, verdict : Verdict) : String
       end
       io << "\n"
     end
+
+    io << timeline_text(plan, outcome, p)
 
     if plan.rate > 0.0
       io << p.bold("Schedule") << "\n"
