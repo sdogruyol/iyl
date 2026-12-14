@@ -49,9 +49,8 @@
 ## Quick start
 
 ```bash
-git clone https://github.com/sdogruyol/iyl && cd iyl
-mkdir -p bin && iyi build --release -o bin/iyl iyl.iyi      # needs iyi 0.22+, see Installation
-bin/iyl http://localhost:3000 -d 30s -c 64 --max-p99 250ms
+curl -fsSL https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/install.sh | sh     # see Installation for Windows, Docker, Actions
+iyl http://localhost:3000 -d 30s -c 64 --max-p99 250ms
 ```
 
 Thirty seconds, 64 connections, and an exit code that is `1` when the p99 goes over 250 ms. That is the whole setup.
@@ -229,41 +228,66 @@ The release binary is one ~5.5 MB file that links nothing but libc.
 
 ## Installation
 
-iyl is built with the iyi toolchain. There are no prebuilt binaries yet.
+iyl is one executable with no runtime to install and no OpenSSL: TLS is iyi's own. Pick the way that fits where you are.
 
-**1. Install iyi** (0.22.0 or later):
+**Linux, macOS** (a script, no root; it installs to `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/install.sh | sh
+```
+
+**Windows** (PowerShell, no admin; it installs to `%LOCALAPPDATA%\Programs\iyl\bin` and adds that to your PATH):
+
+```powershell
+irm https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/install.ps1 | iex
+```
+
+**Docker** (about 5 MB: the binary and a CA bundle, on an empty base):
+
+```bash
+docker run --rm ghcr.io/sdogruyol/iyl http://host.docker.internal:3000 -d 30s --max-p99 250ms
+```
+
+**GitHub Actions:**
+
+```yaml
+- uses: sdogruyol/iyl@v1
+  with:
+    url: http://localhost:3000/api
+    duration: 30s
+    max-p99: 250ms
+```
+
+[The action](docs/github-action.md) installs iyl, runs it, and puts the report on the job summary.
+
+**By hand:** every release has the binaries (`iyl-linux-x86_64`, `iyl-linux-aarch64`, `iyl-macos-arm64`, `iyl-windows-x86_64.exe`) and a `SHA256SUMS` on its [releases page](https://github.com/sdogruyol/iyl/releases). The Linux ones are fully static (musl), so they run on any distribution, Alpine and an empty container included.
+
+**Pin a version, or choose a directory:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/install.sh | sh -s -- --version 1.0.0 --dir /usr/local/bin
+```
+
+```powershell
+$env:IYL_VERSION = "1.0.0"; irm https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/install.ps1 | iex
+```
+
+**Is it the file we built?** The scripts check the download against the release's `SHA256SUMS` before they install anything, and refuse to install without it. Each binary also carries a build provenance attestation, which says which commit and workflow built it:
+
+```bash
+gh attestation verify iyl-linux-x86_64 --repo sdogruyol/iyl
+```
+
+**From source** needs [iyi](https://github.com/iyilang/iyi) 0.22.0 or later:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh        # Linux, macOS
 irm https://raw.githubusercontent.com/iyilang/iyi/master/install.ps1 | iex             # Windows (PowerShell)
-```
-
-**2. Build iyl:**
-
-```bash
 git clone https://github.com/sdogruyol/iyl && cd iyl
 mkdir -p bin && iyi build --release -o bin/iyl iyl.iyi
-bin/iyl --version
 ```
 
-The result is one executable with no runtime to install and no OpenSSL: TLS is iyi's own.
-
-**In GitHub Actions**, the same two steps, with iyi pinned:
-
-```yaml
-- name: Install iyi
-  run: |
-    curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
-    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-  env:
-    IYI_VERSION: "0.22.0"
-
-- name: Build iyl
-  run: |
-    git clone --depth 1 https://github.com/sdogruyol/iyl
-    cd iyl && mkdir -p bin && iyi build --release -o bin/iyl iyl.iyi
-    echo "$PWD/bin" >> "$GITHUB_PATH"        # later steps just say `iyl`
-```
+There is no Intel Mac binary: iyi, which builds iyl, runs on Apple Silicon.
 
 ---
 
@@ -309,7 +333,7 @@ iyl --urls-file urls.txt -d 30s -c 50 \
 | `--success-status` | Which statuses count as success (default `200-299`) |
 | `--assert-json`, `--assert-body-contains`, `--assert-body-not-contains` | [Assertions](docs/ci.md#assertions) |
 | `-o`, `--output-format` | `text`, `json`, `csv`, `markdown`, `junit` or `quiet` (`--json` for short) |
-| `--save`, `--junit` | Also write the JSON / JUnit report to a file |
+| `--save`, `--junit`, `--markdown` | Also write the JSON / JUnit / Markdown report to a file |
 | `--config`, `--profile` | [`iyl.toml`](docs/config.md) and a profile of it |
 
 The full list is in [docs/usage.md](docs/usage.md) and `iyl --help`.
@@ -355,14 +379,22 @@ A breached gate outranks a signal; an unreachable target outranks a gate, since 
 
 ```yaml
 - name: Load test
-  run: |
-    iyl http://localhost:3000/api -d 30s -q 500 \
-      --max-p99 250ms --fail-on-rate-miss \
-      --baseline perf/baseline.json --save result.json \
-      --junit iyl.xml -o markdown >> "$GITHUB_STEP_SUMMARY"
+  id: load
+  uses: sdogruyol/iyl@v1
+  with:
+    url: http://localhost:3000/api
+    duration: 30s
+    rate: 500
+    max-p99: 250ms
+    baseline: perf/baseline.json
+    junit: iyl.xml
+    upload-artifact: iyl-report
+    args: |
+      --fail-on-rate-miss
+      --assert-json .status == ok
 ```
 
-The Markdown report lands in the job summary, `iyl.xml` is a JUnit report any test-report action reads (a test case for the run, every gate and every assertion), and `result.json` is the next run's baseline. Under `GITHUB_ACTIONS`, iyl also writes `::error` annotations to stderr for each breach, so a failure shows up on the pull request instead of in a log. [docs/ci.md](docs/ci.md) has the rest, including `iyl compare BEFORE.json AFTER.json` for holding two saved runs against each other.
+The Markdown report lands in the job summary, `iyl.xml` is a JUnit report any test-report action reads (a test case for the run, every gate and every assertion), and the JSON report is uploaded as an artifact, ready to be the next run's `baseline`. The step fails with iyl's exit code when a gate breaks, and its outputs (`p99-ms`, `requests-per-second`, `limit` for `find-limit`, ...) are there for the steps after it. Under `GITHUB_ACTIONS`, iyl also writes `::error` annotations for each breach, so a failure shows up on the pull request instead of in a log. [The action's reference](docs/github-action.md) lists every input; [docs/ci.md](docs/ci.md) has the rest, including `iyl compare BEFORE.json AFTER.json` for holding two saved runs against each other. Without the action it is `curl ... | sh` and one `iyl` line.
 
 ### Configuration file
 
@@ -437,7 +469,7 @@ Not yet. HTTP/1.1 only.
 
 **Is there a prebuilt binary, a Docker image, a GitHub Action?**
 
-Not yet. iyl is built from source with the iyi toolchain, and CI builds and tests it on Linux, macOS and Windows on every push. See [Installation](#installation).
+All three. Binaries for Linux (x86_64, aarch64; fully static), macOS (arm64) and Windows, an install script for each platform that checks the download against the release's checksums, a multi-architecture image on `ghcr.io/sdogruyol/iyl`, and `sdogruyol/iyl` for GitHub Actions. See [Installation](#installation). The release is built and smoke-tested by one workflow, and CI tries the install scripts and the action on every push.
 
 **Why is there no `--insecure`?**
 
@@ -466,6 +498,7 @@ No. iyl is for testing your own servers and CI pipelines. Do not use it against 
 | [Stages](docs/stages.md) | Steps, ramps and pauses; per-stage gates |
 | [Find the limit](docs/find-limit.md) | `iyl find-limit`: how it searches, how it ends |
 | [CI](docs/ci.md) | Gates, assertions, exit codes, JUnit and annotations, `compare`, Actions |
+| [The GitHub Action](docs/github-action.md) | Inputs, outputs, `args`, versions, examples |
 | [Configuration file](docs/config.md) | `iyl.toml`, profiles, `${ENV}` |
 | [Reports](docs/reports.md) | JSON schema, CSV, the timeline |
 | [How it works](docs/how-it-works.md) | Workers, histograms, TLS; development |
