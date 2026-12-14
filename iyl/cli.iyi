@@ -44,14 +44,14 @@ def valued : Array(String)
    "--max-p50", "--max-p75", "--max-p90", "--max-p95", "--max-p99", "--max-p999",
    "--max-avg", "--max-latency", "--min-rps", "--max-fail-rate",
    "--assert-body-contains", "--assert-body-not-contains", "--assert-json", "--assert-max-body",
-   "--max-assertion-fail-rate", "--timeline-interval"]
+   "--max-assertion-fail-rate", "--timeline-interval", "--junit"]
 end
 
 # Flags that stand alone.
 def switches : Array(String)
   ["-h", "--help", "-V", "--version", "--body-stdin", "--disable-keepalive", "--no-keepalive",
    "-L", "--follow-redirects", "--random-path", "--json", "--progress", "--no-progress",
-   "--no-color", "--fail-on-error", "--fail-on-transport-error", "--fail-on-rate-miss"]
+   "--no-color", "--annotations", "--no-annotations", "--fail-on-error", "--fail-on-transport-error", "--fail-on-rate-miss"]
 end
 
 def unknown(flag : String) : ConfigError
@@ -195,6 +195,8 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
   assert_fail_rate = 0.0
   assert_option : String | Nil = nil
   timeline_ns = 1_000_000_000_i64
+  junit_path = nil
+  annotations : Bool | Nil = nil
 
   i = 0
   while i < args.size
@@ -236,6 +238,8 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
       when "--progress"                            then progress = true
       when "--no-progress"                         then progress = false
       when "--no-color"                            then color = false
+      when "--annotations"                         then annotations = true
+      when "--no-annotations"                      then annotations = false
       when "--fail-on-error"                       then fail_on_error = true
       when "--fail-on-transport-error"             then fail_on_transport = true
       when "--fail-on-rate-miss"                   then fail_on_rate_miss = true
@@ -316,10 +320,11 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     when "-o", "--output-format"
       format = v.strip.downcase
       format = "markdown" if format == "md"
-      unless ["text", "json", "csv", "markdown", "quiet"].includes?(format)
-        return ConfigError.new("#{flag} '#{v}' is not one of text, json, csv, markdown, quiet")
+      unless ["text", "json", "csv", "markdown", "junit", "quiet"].includes?(format)
+        return ConfigError.new("#{flag} '#{v}' is not one of text, json, csv, markdown, junit, quiet")
       end
-    when "--save" then save_path = v
+    when "--save"  then save_path = v
+    when "--junit" then junit_path = v
     when "--latency-correction"
       case v.strip.downcase
       when "on", "true", "yes"  then correction = true
@@ -439,7 +444,7 @@ pub def parse_args(args : Array(String), stdout_tty : Bool, stderr_tty : Bool, n
     rate, timeout_ms, request_timeout_ns, keepalive, follow, max_redirects, proxy, proxy_auth, cacert, random_path,
     success, success_text, format, save_path, progress, color && format == "text", correction, List.new(gates),
     fail_on_error, fail_on_transport, fail_on_rate_miss, baseline_path, baseline_text, max_regression,
-    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate), timeline_ns)
+    Checks.new(List.new(assertions), assert_max_body, assert_fail_rate), timeline_ns, junit_path, annotations)
 end
 
 pub def usage : String
@@ -483,9 +488,14 @@ pub def usage : String
         --success-status LIST   statuses that count as success (default 200-299), e.g. 200-299,304
 
   Output:
-    -o, --output-format FMT     text, json, csv, markdown or quiet (default text)
+    -o, --output-format FMT     text, json, csv, markdown, junit or quiet (default text)
         --json                  same as --output-format json
         --save PATH             also write the JSON report to PATH
+        --junit PATH            also write a JUnit XML report to PATH: a test case for the
+                                run, every gate and every assertion
+        --annotations, --no-annotations
+                                GitHub Actions workflow commands on stderr for each breach
+                                (default: when GITHUB_ACTIONS is true)
         --timeline-interval TIME
                                 width of a slice of the report's timeline (default 1s, at least 100ms)
         --progress, --no-progress

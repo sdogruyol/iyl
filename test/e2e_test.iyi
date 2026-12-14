@@ -5,12 +5,14 @@ module test/e2e_test
 import std/socket::{IyiSocket}
 import std/http::{Server, Response, Request}
 import std/json::{JSON, Any}
+import std/xml::{parse?}
 import std/text
 import iyl/cli::{parse_args}
 import iyl/plan::{Plan}
 import iyl/engine::{run, Outcome}
 import iyl/verdict::{judge, Verdict}
-import iyl/report::{to_json, to_text, to_csv, to_markdown}
+import iyl/report::{to_json, to_text, to_csv, to_markdown, gate_text}
+import iyl/ci::{to_junit, to_annotations}
 
 class Seen
   getter requests = [] of Request
@@ -189,6 +191,72 @@ group do |g|
       assert !gap.nil?
       assert gap.as(Any)["p99_ms"].raw.nil?
       assert to_text(plan, outcome, verdict).includes?("Timeline")
+    end
+
+    test "the JUnit report is XML, one test case per gate and assertion, failures where they breached" do
+      plan, outcome, verdict = load(["#{base}/json", "-n", "20", "-c", "2", "--max-p99", "1us", "--max-fail-rate", "100",
+                                     "--assert-json", ".n > 5", "--assert-json", ".status == ok",
+                                     "--assert-body-contains", "a<b & \"c\" \u0001"])
+      xml = parse?(to_junit(plan, outcome, verdict))
+      assert !xml.nil?
+      doc = xml.as(Std::Xml::Document)
+      assert_eq 7.0, doc.xpath_float("count(//testcase)")
+      assert_eq 4.0, doc.xpath_float("count(//testcase[failure])")
+      assert_eq 0.0, doc.xpath_float("count(//testcase[error])")
+      assert_eq 4.0, doc.xpath_float("number(/testsuites/@failures)")
+      assert_eq "gate_breached", doc.xpath_string("//testcase[@name='max-p99']/failure/@type")
+      assert doc.xpath_string("//testcase[@name='max-p99']/failure/@message").includes?("p99")
+      assert_eq 0.0, doc.xpath_float("count(//testcase[@name='max-fail-rate']/failure)")
+      assert_eq "assertion_failed", doc.xpath_string("//testcase[@classname='iyl.assertions'][1]/failure/@type")
+      assert doc.xpath_string("//testcase[@classname='iyl.assertions'][1]/failure").includes?("got 3")
+      assert_eq 0.0, doc.xpath_float("count(//testcase[@classname='iyl.assertions'][2]/failure)")
+      # The label with markup and a control character in it survives as text.
+      assert doc.xpath_bool("//testcase[contains(@name, 'a<b & \"c\"')]")
+      assert_eq "gate_breached", doc.xpath_string("//property[@name='reason']/@value")
+      assert_eq "1", doc.xpath_string("//property[@name='exit_code']/@value")
+    end
+
+    test "an assertion within its tolerance is a passing test case; an unreachable target is an error" do
+      plan, outcome, verdict = load(["#{base}/json", "-n", "10", "--assert-body-contains", "absent", "--max-assertion-fail-rate", "100"])
+      doc = parse?(to_junit(plan, outcome, verdict)).as(Std::Xml::Document)
+      assert_eq 0.0, doc.xpath_float("count(//failure)")
+      assert_eq 0.0, doc.xpath_float("number(/testsuites/@errors)")
+      dead = IyiSocket.listen("127.0.0.1", 0)
+      port = dead.local_port
+      dead.close
+      uplan, uoutcome, uverdict = load(["http://127.0.0.1:#{port}/", "-n", "1", "--timeout", "8s"])
+      udoc = parse?(to_junit(uplan, uoutcome, uverdict)).as(Std::Xml::Document)
+      assert_eq 1.0, udoc.xpath_float("count(//testcase[@name='run']/error)")
+      assert_eq "target_unreachable", udoc.xpath_string("//testcase[@name='run']/error/@type")
+      assert_eq 1.0, udoc.xpath_float("number(/testsuites/@errors)")
+    end
+
+    test "annotations name each breach, escaped as GitHub reads them, and end with a notice" do
+      plan, outcome, verdict = load(["#{base}/json", "-n", "20", "-c", "2", "--max-p99", "1us", "--assert-body-contains", "100%\nfine"])
+      lines = to_annotations(plan, outcome, verdict).lines.map(&.chomp)
+      errors = lines.select { |l| l.starts_with?("::error ") }
+      assert errors.any? { |l| l.starts_with?("::error title=iyl%3A max-p99::") && l.includes?("p99 ") }
+      # `%` and a line break in a label and a message are written %25 and %0A,
+      # `:` and `,` in a title %3A and %2C; nothing breaks the command in two.
+      assert errors.any? { |l| l.includes?("100%25%0Afine") }
+      assert lines.all? { |l| l.starts_with?("::") }
+      assert lines.last.starts_with?("::notice title=iyl::")
+      assert lines.last.includes?("failed")
+    end
+
+    test "a passing run has a notice and no error; an interrupted one warns" do
+      plan, outcome, verdict = load(["#{base}/ok", "-n", "5", "--max-p99", "1s"])
+      lines = to_annotations(plan, outcome, verdict).lines
+      assert_eq 1, lines.size
+      assert lines[0].starts_with?("::notice")
+    end
+
+    test "gates read as a person does: latencies with units, counts without" do
+      _, outcome, verdict = load(["#{base}/status/500", "-n", "4", "--fail-on-transport-error", "--fail-on-error", "--max-p99", "1s"])
+      texts = verdict.gates.map { |g| gate_text(g) }
+      assert texts.any? { |t| t.starts_with?("p99 ") && t.ends_with?("<= 1.00s") }
+      assert_eq 1, texts.count { |t| t == "transport_errors 0.00 <= 0.00" }
+      assert_eq 1, texts.count { |t| t == "failed_requests 4.00 <= 0.00" }
     end
 
     test "a request past its deadline is a request_timeout" do

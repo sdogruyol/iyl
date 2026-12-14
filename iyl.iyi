@@ -9,6 +9,7 @@ import iyl/fdlimit::{reserve}
 import iyl/compare::{run_compare}
 import iyl/verdict::{judge}
 import iyl/report::{to_text, to_json, to_csv, to_markdown}
+import iyl/ci::{to_junit, to_annotations}
 
 # `iyl compare` holds two earlier reports against each other; a host that is
 # called `compare` is written `http://compare`.
@@ -40,12 +41,19 @@ in Iyl::Plan::Plan
   verdict = judge(plan, outcome)
   save = plan.save_path
   File.write(save, to_json(plan, outcome, verdict) + "\n") if save.is_a?(String)
+  junit = plan.junit_path
+  File.write(junit, to_junit(plan, outcome, verdict)) if junit.is_a?(String)
   case plan.format
   when "json"     then puts to_json(plan, outcome, verdict)
   when "csv"      then print to_csv(plan, outcome, verdict)
   when "markdown" then print to_markdown(plan, outcome, verdict)
+  when "junit"    then print to_junit(plan, outcome, verdict)
   when "text"     then print to_text(plan, outcome, verdict)
   end
+  asked = plan.annotations
+  annotate = asked.nil? ? Program.env("GITHUB_ACTIONS") == "true" : asked
+  STDERR.print to_annotations(plan, outcome, verdict) if annotate
+  STDERR.flush
   STDOUT.flush
   exit verdict.exit_code
 end
