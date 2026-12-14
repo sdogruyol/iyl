@@ -27,6 +27,11 @@ check "a minor tag follows the latest" "" "$(version_for '' v1.2)"
 check "a branch follows the latest" "" "$(version_for '' master)"
 check "no ref follows the latest" "" "$(version_for '' '')"
 check "an explicit version beats the ref" "2.0.0" "$(version_for v2.0.0 v1.2.3)"
+
+noticed() { { sh "$here/resolve-version.sh" "$1" "$2" > /dev/null; } 2>&1; }
+check "following v1 is silent" "" "$(noticed '' v1)"
+check "following v1.2 is silent" "" "$(noticed '' v1.2)"
+check "following a branch is said" "yes" "$(noticed '' master | grep -q 'not a release tag' && echo yes)"
 check "an explicit version has no v" "2.0.0" "$(version_for 2.0.0 '')"
 
 # args_of VAR=value ...: the arguments run.sh builds, one a line, joined by |.
