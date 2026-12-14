@@ -76,6 +76,7 @@ iyl --urls-file urls.txt -d 30s -c 50 \
 | `-c, --connections N` | connections open at once (default 10); the open file limit is raised toward its hard limit when N needs it, and a hard limit too low for N is a usage error (2), not a run of failed connects |
 | `-w, --workers N` | threads driving them (default: the cores, at most one per connection) |
 | `-q, --rate R` | requests a second across all connections, fractions allowed |
+| `--stages SPEC` | a load that changes over the run, [below](#stages): `30s:100,1m:100-500,30s:0` |
 | `--warmup TIME` | load without measuring first; its connections stay open for the run |
 | `--timeout TIME` | bound on each connect, read and write (default 10s, `0` for none) |
 | `--request-timeout TIME` | bound on a whole request, redirects and body included |
@@ -222,6 +223,56 @@ also not what anyone experienced. Latency gates read the corrected numbers
 whenever `--rate` is set; `--latency-correction off` makes them read service
 time. Without `--rate` there is no schedule, and the two are the same.
 
+## Stages
+
+A load that is one rate for thirty seconds tells you whether the service holds
+that rate. The question that comes before a capacity decision is where it
+stops: how it behaves as the load climbs, whether it recovers after a spike.
+`--stages` is the schedule of `--rate` with the rate changing as the run goes:
+
+```sh
+iyl http://localhost:3000/api -c 64 \
+  --stages "30s:100,1m:100-500,30s:500,30s:0,30s:100" \
+  --stage-threshold "2 max-p99 400ms" --stage-threshold "5 max-p99 150ms"
+```
+
+Each stage is `LENGTH:RATE`, in requests a second across all connections: a
+rate alone holds it, `FROM-TO` ramps in a straight line, and a rate of `0` is
+a pause, so the stage after it shows the service coming back. Fractions are
+fine (`1m:0.5`), and the last stage cannot be a pause. The run lasts as long as
+the stages do (a shorter `--duration`, or `--requests`, ends it sooner), and
+`--stages` replaces `--rate`.
+
+It is a schedule in the sense the [honest latency](#honest-latency) section
+means: request *k* is due when the requests the stages ask for, counted from
+the start, reach *k*, whatever happened before it, so a service that stalls in
+a ramp is charged for the backlog and a run can never claim a rate it did not
+reach. Latency is measured, and gated, from when each request was due.
+
+```text
+Stages  (latency corrected)
+    #   length         rate        due       sent      req/s   failed        p50        p99
+    1       2s        200/s        400        400      200.0    0.00%      316us     2.85ms
+    2       2s   200-1000/s      1,200      1,200      600.0    0.00%      251us     3.06ms
+    3       2s          0/s          0          0        0.0    0.00%        0us        0us
+    4       2s        500/s      1,000      1,000      500.4    0.00%      259us     3.24ms
+```
+
+A request belongs to the stage it was *due* in, so a stall during a ramp is
+reported against the stage that asked for the load, not the one that happened
+to be running when the answer came. `--stage-threshold 'N METRIC VALUE'` is a
+[gate](#gates) over one stage's requests (`METRIC` as for `--url-threshold`;
+`min-rps` reads the time the run spent in that stage). The JSON report holds
+the same rows as `stages`, and the [timeline](#timeline) shows the pauses as a
+run of dots.
+
+`stages` is a key of [`iyl.toml`](#configuration-file) too, as one string or as a list of
+them:
+
+```toml
+stages = ["30s:100", "1m:100-500", "30s:0"]
+```
+
 ## Timeline
 
 A run's numbers are one number each, and a stall is a thing that happens at
@@ -263,6 +314,7 @@ its unit (`1.5s`).
 | `--fail-on-rate-miss` | the run attained less than 99% of `--rate` |
 | `--max-assertion-fail-rate PCT` | more than PCT percent of the answers judged broke an [assertion](#assertions); always evaluated when there are assertions, default 0 |
 | `--url-threshold 'PATTERN METRIC VALUE'` | METRIC, over the URLs containing PATTERN, breaches VALUE |
+| `--stage-threshold 'N METRIC VALUE'` | METRIC, over the requests due in stage N (from 1) of [`--stages`](#stages), breaches VALUE |
 | `--baseline PATH` | p50, p99 or throughput regressed more than `--max-regression` percent (default 10) against an earlier JSON report |
 
 A `--url-threshold` whose pattern matches none of the URLs under load is a
@@ -403,13 +455,14 @@ does not apply. All latencies are milliseconds.
 |---|---|
 | `schema_version` | `1`; moves only when a key changes meaning or goes away |
 | `tool`, `title`, `mode` | `{name, version}`, the URL (or the first and a count), and `duration`, `requests` or `both` |
-| `config` | workers, connections, requests, duration, warmup, rate, method, keep-alive, redirects, latency correction, timeouts, success statuses, config_file |
+| `config` | workers, connections, requests, duration, warmup, rate, stages, method, keep-alive, redirects, latency correction, timeouts, success statuses, config_file |
 | `summary` | requests, responses, ok, failed (HTTP), transport_errors, abandoned (in flight when the run was cut), redirects, elapsed_seconds, requests_per_second, failure_rate_percent |
 | `rate` | requested and attained rate, attainment_percent, scheduled, issued and skipped requests, max_send_delay_ms; all but `attained_per_second` null without `--rate` |
 | `transfer` | total body bytes as received, per response, per second |
 | `latency_ms`, `corrected_latency_ms`, `send_delay_ms` | count, avg, min, max, stdev, p50, p75, p90, p95, p99, p999 |
 | `phases_ms` | `dns`, `connect`, `tls` (per new connection), `ttfb`, `total` (per response): count, avg, min, max, p50, p95, p99 |
 | `histogram` | ten bars, each the same ratio wide: start_ms, end_ms, count, percent |
+| `stages` | under `--stages`, per stage: stage, start_seconds, length_seconds, rate_from, rate_to, requests_due, requests, attained_per_second, failed, transport_errors, failure_rate_percent and service and corrected p50 and p99; `null` otherwise |
 | `statuses` | per status: code, count, percent, success, avg_ms, p50_ms, p95_ms, p99_ms |
 | `transport_errors` | per kind: category, count, percent, one sample message |
 | `assertions` | with assertions: answers_judged, answers_failed, failure_rate_percent, max_failure_rate_percent, and per assertion its text, kind, evaluated, failed and one sample sentence; `null` otherwise |
@@ -498,6 +551,7 @@ TLS under a test CA (`test/fixtures`), and a proxy that tunnels.
 | `iyl/histogram` | log-bucketed latency histograms |
 | `iyl/check` | assertions on a body, read and judged |
 | `iyl/timeline` | the run a slice at a time |
+| `iyl/pacing` | `--stages`: when each request of a changing rate is due |
 | `iyl/compare` | `iyl compare`: two reports against each other |
 | `iyl/ci` | the JUnit report and GitHub annotations |
 | `iyl/verdict` | gates, the baseline comparison, the exit code |
