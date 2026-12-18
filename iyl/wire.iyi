@@ -99,21 +99,33 @@ pub struct Setup
   end
 end
 
+# How long a name's addresses are used before it is looked up again: about a
+# minute, as a browser keeps them, so that a long run follows a name that moves
+# (a failover, a load balancer that changed its addresses) for its new
+# connections. A connection already open stays where it is.
+DNS_TTL_NS = 60_000_000_000_i64
+
 # Addresses a worker has looked up, so that a run without keep-alive does not
-# ask a name server once per request: a lookup is timed when it happens.
+# ask a name server once per request: a lookup is timed when it happens, the
+# first and each one after an entry has expired.
 pub class DnsCache
-  @entries : Hash(String, Array(IPAddress))
+  getter ttl_ns : Int64
+  @entries : Hash(String, Tuple(Array(IPAddress), Int64))
 
-  def initialize
-    @entries = {} of String => Array(IPAddress)
+  def initialize(@ttl_ns : Int64 = DNS_TTL_NS)
+    @entries = {} of String => Tuple(Array(IPAddress), Int64)
   end
 
-  def get(host : String) : Array(IPAddress) | Nil
-    @entries[host]?
+  # The addresses *host* had when it was looked up, or nil when it never was
+  # or the lookup is older than the cache's lifetime at *now*.
+  def get(host : String, now : Int64 = now_ns) : Array(IPAddress) | Nil
+    entry = @entries[host]?
+    return nil if entry.nil?
+    now - entry[1] < @ttl_ns ? entry[0] : nil
   end
 
-  def put(host : String, addresses : Array(IPAddress)) : Nil
-    @entries[host] = addresses
+  def put(host : String, addresses : Array(IPAddress), now : Int64 = now_ns) : Nil
+    @entries[host] = {addresses, now}
   end
 end
 
@@ -476,8 +488,12 @@ def parse_head(conn : Conn, size : Int32, want_location : Bool) : Head | Fault
       end
       value_n = eol - v
       if held_is?(conn, at, name_n, "content-length")
-        length = held_number(conn, v, value_n)
-        return Fault.new("protocol_error", "the answer's Content-Length is not a number") if length < 0
+        given = held_number(conn, v, value_n)
+        return Fault.new("protocol_error", "the answer's Content-Length is not a number") if given < 0
+        # Two that disagree leave the body's end unknown (RFC 9112 section
+        # 6.3): reading either would misframe every answer after it.
+        return Fault.new("protocol_error", "the answer has Content-Length headers that disagree") if length >= 0 && given != length
+        length = given
       elsif held_is?(conn, at, name_n, "transfer-encoding")
         chunked = held_has?(conn, v, value_n, "chunked")
       elsif held_is?(conn, at, name_n, "connection")
@@ -492,6 +508,14 @@ def parse_head(conn : Conn, size : Int32, want_location : Bool) : Head | Fault
   Head.new(status, http10, length, chunked, close, keep_alive, location, size)
 end
 
+# Whether a request that could not be sent on a kept connection is worth one
+# more try on a fresh one: the server had closed the connection while it sat
+# idle. A wait that ran out is not that: the server or the network was slow,
+# and it is reported as the timeout it was instead of being hidden by a retry.
+pub def stale_send?(fault : Fault, served : Int32) : Bool
+  served > 0 && !fault.category.ends_with?("_timeout")
+end
+
 # Sends *request* on *conn* and reads the whole answer, counting its body:
 # the head parsed in place, the body read past through the connection's one
 # buffer, framed by its length, by chunks, or by the connection's close.
@@ -499,7 +523,7 @@ pub def exchange(conn : Conn, request : String, head_request : Bool, want_locati
   started_empty = conn.held == 0
   sent = conn.send(request, limits)
   if sent.is_a?(Fault)
-    return Fault.new(sent.category, sent.detail, true) if conn.served > 0
+    return Fault.new(sent.category, sent.detail, true) if stale_send?(sent, conn.served)
     return sent
   end
   return sent if sent.is_a?(Cancelled)
@@ -701,13 +725,20 @@ pub def open(target : Target, proxy : Target | Nil, proxy_auth : String | Nil, t
   Conn.new(connected, client, origin, Setup.new(dns_ns, connect_ns, tls_ns))
 end
 
+# The `CONNECT` asking a proxy for a tunnel to *target*: its host and port,
+# an IPv6 address in brackets both on the request line and in `Host` (RFC 9110
+# section 7.2), so that `::1` and its port cannot be read as one address.
+pub def connect_request(target : Target, proxy_auth : String | Nil) : String
+  host = target.host.includes?(":") ? "[#{target.host}]" : target.host
+  auth = proxy_auth.is_a?(String) ? "Proxy-Authorization: #{proxy_auth}\r\n" : ""
+  "CONNECT #{host}:#{target.port} HTTP/1.1\r\nHost: #{host}:#{target.port}\r\n#{auth}\r\n"
+end
+
 # A `CONNECT` through the proxy on *socket* to *target*'s authority; nil once
 # the proxy answered 2xx and the tunnel is open.
 def open_tunnel(socket : IyiSocket, target : Target, proxy_auth : String | Nil, limits : Limits) : Fault | Cancelled | Nil
   conn = Conn.new(socket, nil, "tunnel", Setup.new(-1_i64, -1_i64, -1_i64))
-  auth = proxy_auth.is_a?(String) ? "Proxy-Authorization: #{proxy_auth}\r\n" : ""
-  request = "CONNECT #{target.host.includes?(":") ? "[#{target.host}]" : target.host}:#{target.port} HTTP/1.1\r\nHost: #{target.host}:#{target.port}\r\n#{auth}\r\n"
-  sent = conn.send(request, limits)
+  sent = conn.send(connect_request(target, proxy_auth), limits)
   return Fault.new("proxy_error", "the proxy took no CONNECT: #{sent.detail}") if sent.is_a?(Fault)
   return sent if sent.is_a?(Cancelled)
   head = read_head(conn, limits, false, true)

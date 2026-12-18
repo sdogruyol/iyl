@@ -1,8 +1,8 @@
 module test/wire_test
 
-import std/socket::{IyiSocket}
+import std/socket::{IyiSocket, IPAddress}
 import std/http::{Server, Response, Request}
-import iyl/wire::{Conn, Answer, Fault, Limits, DnsCache, Setup, BodySink, open, exchange}
+import iyl/wire::{Conn, Answer, Fault, Limits, DnsCache, Setup, BodySink, open, exchange, stale_send?, connect_request}
 import iyl/target::{Target, parse_target}
 
 def handle(req : Request) : Response
@@ -19,6 +19,31 @@ end
 
 def get(path : String, port : Int32, method : String = "GET") : String
   "#{method} #{path} HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\nUser-Agent: test\r\n\r\n"
+end
+
+test "a send that failed on a kept connection is retried when it was closed, not when it was slow" do
+  assert stale_send?(Fault.new("connection_reset", "reset"), 3)
+  assert stale_send?(Fault.new("other", "broken pipe"), 1)
+  assert !stale_send?(Fault.new("write_timeout", "timed out"), 3)
+  assert !stale_send?(Fault.new("request_timeout", "the request ran past its deadline"), 3)
+  # A fresh connection has served nothing: its failure is the server's.
+  assert !stale_send?(Fault.new("connection_reset", "reset"), 0)
+end
+
+test "a CONNECT names an IPv6 host in brackets, on its line and in Host" do
+  six = connect_request(parse_target("https://[::1]:8443/").or_panic, nil)
+  assert six.starts_with?("CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n"), six
+  named = connect_request(parse_target("https://h.test/").or_panic, "Basic eDp5")
+  assert_eq "CONNECT h.test:443 HTTP/1.1\r\nHost: h.test:443\r\nProxy-Authorization: Basic eDp5\r\n\r\n", named
+end
+
+test "a looked-up name is kept for the cache's lifetime, then looked up again" do
+  cache = DnsCache.new(1000_i64)
+  cache.put("a.test", [] of IPAddress, 0_i64)
+  assert cache.get("a.test", 999_i64).is_a?(Array(IPAddress))
+  assert_nil cache.get("a.test", 1000_i64)
+  assert_nil cache.get("b.test", 0_i64)
+  assert_eq 60_000_000_000_i64, DnsCache.new.ttl_ns
 end
 
 listener = IyiSocket.listen("127.0.0.1", 0)
@@ -132,6 +157,46 @@ group do |g|
       assert_eq "connect_refused", outcome.category if outcome.is_a?(Fault)
     end
     stop.send(0)
+    0
+  end
+end
+
+# A server that answers as it is told to, byte for byte: each request on its
+# one connection gets the next of its answers.
+raw = IyiSocket.listen("127.0.0.1", 0)
+raw_port = raw.local_port
+raw_target = parse_target("http://127.0.0.1:#{raw_port}/").or_panic
+answers = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+           "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"]
+
+group do |g|
+  g.spawn do
+    client = raw.accept
+    if client.is_a?(IyiSocket)
+      answers.each do |answer|
+        # A request this small comes in one read.
+        client.read(4096)
+        client.write(answer)
+      end
+      client.close
+    end
+    raw.close
+    0
+  end
+  g.spawn do
+    conn = open(raw_target, nil, nil, nil, DnsCache.new, 5000).or_panic
+    test "Content-Length headers that agree are one; two that disagree are a protocol_error" do
+      same = exchange(conn, get("/", raw_port), false, false, limits)
+      assert same.is_a?(Answer), same.inspect
+      assert_eq 5_i64, same.body_bytes if same.is_a?(Answer)
+      split = exchange(conn, get("/", raw_port), false, false, limits)
+      assert split.is_a?(Fault), split.inspect
+      if split.is_a?(Fault)
+        assert_eq "protocol_error", split.category
+        assert_includes split.detail, "disagree"
+      end
+    end
+    conn.close
     0
   end
 end

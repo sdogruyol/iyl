@@ -555,6 +555,15 @@ def sparkline(values : Array(Float64), gaps : Array(Bool)) : String
   end
 end
 
+# How much of a cell from *start_ns* and *width_ns* long a run of *elapsed_ns*
+# spent inside it: the whole cell but for the last, and never nothing, so a
+# cell's rate always has a time to be over. Offsets are from the run's start.
+def run_inside(start_ns : Int64, width_ns : Int64, elapsed_ns : Int64) : Int64
+  inside = elapsed_ns - start_ns
+  inside = width_ns if inside > width_ns || inside <= 0
+  inside
+end
+
 # The timeline in two lines, throughput and tail latency, at most 60 cells
 # wide: a stall is a run of dots in the first and a spike in the second.
 # Empty for a run too short to have a shape.
@@ -565,9 +574,10 @@ def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
   return "" if count < 3
   group = (count + 59) // 60
   cells = (count + group - 1) // group
-  rates = [] of Float64
+  cell_ns = tl.width_ns * group.to_i64
+  counts = [] of Int64
+  spans = [] of Int64
   tails = [] of Float64
-  gaps = [] of Bool
   cells.times do |c|
     requests = 0_i64
     worst = 0.0
@@ -581,9 +591,29 @@ def timeline_text(plan : Plan, outcome : Outcome, p : Paint) : String
         worst = v if v > worst
       end
     end
-    rates << requests.to_f * 1_000_000_000.0 / (tl.width_ns * group.to_i64).to_f
+    counts << requests
+    spans << run_inside(c.to_i64 * cell_ns, cell_ns, elapsed_ns)
     tails << worst
-    gaps << (requests == 0)
+  end
+  # The run seldom ends on a cell's edge. Its last cell is told by the time the
+  # run spent in it, not a whole cell, or it would show a fall that never
+  # happened; and one shorter than half a cell joins the cell before, since a
+  # rate over a few milliseconds is noise.
+  if cells > 1 && spans[cells - 1] * 2 < cell_ns
+    last = cells - 1
+    counts[last - 1] += counts[last]
+    spans[last - 1] += spans[last]
+    tails[last - 1] = tails[last] if tails[last] > tails[last - 1]
+    counts.pop
+    spans.pop
+    tails.pop
+    cells -= 1
+  end
+  rates = [] of Float64
+  gaps = [] of Bool
+  cells.times do |c|
+    rates << counts[c].to_f * 1_000_000_000.0 / spans[c].to_f
+    gaps << (counts[c] == 0)
   end
   peak = rates.max
   slowest = tails.max

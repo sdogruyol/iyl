@@ -1,6 +1,14 @@
 module test/timeline_test
 
+import std/list::{List}
 import iyl/timeline::{Timeline}
+import iyl/cli::{parse_args}
+import iyl/plan::{Plan}
+import iyl/pacing::{Stage}
+import iyl/tally::{Tally}
+import iyl/engine::{Outcome}
+import iyl/verdict::{judge}
+import iyl/report::{to_text}
 
 SEC = 1_000_000_000_i64
 
@@ -54,4 +62,29 @@ test "merging two workers' timelines adds slice by slice" do
   a.merge(b)
   assert_eq [2_i64, 0_i64, 1_i64], a.slices.map(&.requests)
   assert_eq 3_i64, a.slices.sum(&.requests)
+end
+
+# The text report of an unpaced run answering 100 a second, evenly, until
+# *end_ns*.
+def even_run(end_ns : Int64) : String
+  plan = parse_args(["http://h.test/", "-d", "3s"], false, false, true) { "" }.as(Plan)
+  tally = Tally.new(0, 0, 0_i64, SEC, List.new([] of Stage))
+  at = 5_000_000_i64
+  while at + 1_000_000_i64 < end_ns
+    tally.response(0, at, at, at, at + 1_000_000_i64, 200, true, 2_i64)
+    at += 10_000_000_i64
+  end
+  outcome = Outcome.new(tally, 0_i64, end_ns, 0, 0_i64, 0_i64, 1)
+  to_text(plan, outcome, judge(plan, outcome))
+end
+
+test "an even rate reads even to the run's end, however it falls on a cell" do
+  # Ending 50 ms into a fourth second: that sliver joins the third cell.
+  short = even_run(3_050_000_000_i64)
+  assert_includes short, "3 cells"
+  assert_includes short, "req/s ███  peak 100.0"
+  # Ending 600 ms into it: a cell of its own, told over the 600 ms.
+  long = even_run(3_600_000_000_i64)
+  assert_includes long, "4 cells"
+  assert_includes long, "req/s ████  peak 100.0"
 end

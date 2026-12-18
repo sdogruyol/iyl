@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A write that timed out on a kept connection is reported as a `write_timeout`. It used to be sent again once on a new connection, as if the server had closed the old one, which hid the timeout.
+- A name is looked up again once its addresses are a minute old, so a long run's new connections follow a failover or a load balancer's new addresses. A lookup used to last the whole run.
+- An answer with `Content-Length` headers that disagree is a `protocol_error`. The last one used to win, which could misframe every answer after it on that connection.
+- A `CONNECT` to an IPv6 address through a proxy writes the address in brackets in its `Host` header too, as it already did on its request line.
+- The text report's timeline no longer shows a fall at the end of a run that kept an even rate. Its last cell is read over the time the run spent in it, and a sliver of less than half a cell joins the cell before.
+
 ## 1.1.0 (2026-12-18)
 
 ### Changed
