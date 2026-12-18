@@ -76,6 +76,25 @@ pub def failure_percent(t : Tally) : Float64
   t.requests > 0 ? (t.failed + t.faults).to_f * 100.0 / t.requests.to_f : 0.0
 end
 
+# Whether a failed request breaches the run without a gate asking for it:
+# unless a tolerance for failures was given. An answer that is fast and wrong
+# would otherwise pass every latency gate, and a target answering nothing but
+# 503s would look its fastest. A `max-fail-rate` of any scope (global, a
+# URL's, a stage's) or `--fail-on-error` is such a tolerance, and
+# `--max-fail-rate 100` turns the check off.
+pub def failures_gated_by_default?(plan : Plan) : Bool
+  !plan.fail_on_error && plan.gates.none? { |g| g.name == "max-fail-rate" }
+end
+
+# The share of requests that failed other than by breaking an assertion: an
+# answer that broke one is held to `--max-assertion-fail-rate` instead, so
+# that its tolerance is not undone here. An answer is only judged when its
+# status succeeded, so every one that broke an assertion is among `failed`.
+pub def unasserted_failure_percent(t : Tally) : Float64
+  return 0.0 if t.requests == 0
+  (t.failed - t.check_failed + t.faults).to_f * 100.0 / t.requests.to_f
+end
+
 def percentile_of(name : String) : Float64
   case name
   when "max-p50" then 50.0
@@ -218,6 +237,9 @@ pub def judge(plan : Plan, outcome : Outcome) : Verdict
   t = outcome.tally
   results = [] of GateResult
   plan.gates.each { |gate| results << evaluate(gate, plan, outcome) }
+  if failures_gated_by_default?(plan)
+    results << GateResult.new("max-fail-rate", "global", "failure_rate_percent", "<=", 0.0, unasserted_failure_percent(t))
+  end
   if plan.fail_on_error
     results << GateResult.new("fail-on-error", "global", "failed_requests", "<=", 0.0, (t.failed + t.faults).to_f)
   end

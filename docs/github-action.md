@@ -39,7 +39,7 @@ The typed inputs are the options a CI file sets most. **Every other iyl option g
 | `stages` | `--stages` | A [load that changes](stages.md) |
 | `warmup` | `--warmup` | Load before measuring |
 | `max-p95`, `max-p99` | `--max-p95`, `--max-p99` | Fail the step over this latency |
-| `max-fail-rate` | `--max-fail-rate` | Fail the step over this percent of failures |
+| `max-fail-rate` | `--max-fail-rate` | Fail the step over this percent of failures (default 0: any failure fails it) |
 | `min-rps` | `--min-rps` | Fail the step under this throughput |
 | `baseline` | `--baseline` | Fail the step when slower than an earlier JSON report |
 | `headers` | `--header` | One `Name: value` a line |

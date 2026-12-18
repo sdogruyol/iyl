@@ -570,7 +570,9 @@ pub def usage : String
         --max-latency MS        slowest request
                                 (MS is milliseconds, or a time with its unit: 1.5s)
         --min-rps N             throughput
-        --max-fail-rate PCT     failed requests, HTTP and transport, in percent
+        --max-fail-rate PCT     failed requests, HTTP and transport, in percent (default 0:
+                                any failure breaches, unless a max-fail-rate gate of any
+                                scope or --fail-on-error is given; 100 turns it off)
         --fail-on-error         any failed request
         --fail-on-transport-error
                                 any request that got no HTTP answer

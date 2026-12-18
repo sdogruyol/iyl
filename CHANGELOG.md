@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A failed request now fails the run by default.** Before, a run with only latency gates passed however many of its requests failed, since a fast `500` or `503` pulls the percentiles down: `iyl URL --max-p99 250ms` passed a target that answered nothing but `500`s, and `iyl find-limit` said such a target "holds" any rate. Without a gate that names failures, every run is now held to a `max-fail-rate` of 0, reported like any other gate. Broken assertions are left to `--max-assertion-fail-rate`. Any `max-fail-rate` (global, per URL or per stage) or `--fail-on-error` replaces the default; `--max-fail-rate 100` restores the old behaviour.
+
 ## 1.0.1 (2026-12-14)
 
 ### Fixed

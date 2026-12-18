@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/sdogruyol/iyl/master/scripts/instal
 iyl http://localhost:3000 -d 30s -c 64 --max-p99 250ms
 ```
 
-Thirty seconds, 64 connections, and an exit code that is `1` when the p99 goes over 250 ms. That is the whole setup.
+Thirty seconds, 64 connections, and an exit code that is `1` when the p99 goes over 250 ms, or when any request fails: a fast `500` is not a pass. That is the whole setup.
 
 <p align="center">
   <img src="assets/demo.svg" alt="iyl against a target that stalls: the server's own p99 looks fine, the latency a user waited does not, and the gate fails the build" width="860">
@@ -353,12 +353,14 @@ Any breached gate exits `1`. Latency limits are milliseconds, or a time with its
 | `--max-p50` … `--max-p999 MS` | that percentile is above MS |
 | `--max-avg MS`, `--max-latency MS` | the average, or the slowest request, is above MS |
 | `--min-rps N` | throughput is below N requests a second |
-| `--max-fail-rate PCT` | more than PCT percent of requests failed (HTTP or transport) |
+| `--max-fail-rate PCT` | more than PCT percent of requests failed (HTTP or transport); default 0, see below |
 | `--fail-on-error`, `--fail-on-transport-error` | any request failed, or got no HTTP answer |
 | `--fail-on-rate-miss` | the run attained less than 99% of the rate asked for |
 | `--url-threshold 'PATTERN METRIC VALUE'` | METRIC, over the URLs containing PATTERN, breaches VALUE |
 | `--stage-threshold 'N METRIC VALUE'` | METRIC, over the requests due in stage N, breaches VALUE |
 | `--baseline PATH` | p50, p99 or throughput regressed more than `--max-regression` percent (default 10) against an earlier report |
+
+A failed request breaches the run even when no gate names failures: without that, an answer that is fast and wrong would pass every latency gate, and a target answering nothing but `503`s would look its fastest. This default is a `max-fail-rate` gate of 0 that leaves broken [assertions](ci.md#assertions) to `--max-assertion-fail-rate`. Any `max-fail-rate` (global, `--url-threshold` or `--stage-threshold`) or `--fail-on-error` replaces it; `--max-fail-rate 100` turns it off, and `--success-status` says which statuses count as a success.
 
 A `--url-threshold` whose pattern matches none of the URLs is a usage error, so a renamed endpoint fails the build instead of quietly losing its gate.
 
@@ -426,6 +428,7 @@ connections = 200
 | Feature | iyl | oha | wrk |
 |---------|:---:|:---:|:---:|
 | **CI gates → exit code** (percentiles, throughput, failure rate) | ✅ | - | - |
+| **Failed requests fail the run** by default | ✅ | - | - |
 | **Per-endpoint and per-stage gates** | ✅ | - | - |
 | **Exit code taxonomy** (slow / bad usage / unreachable) | ✅ | - | - |
 | **Coordinated-omission correction** | ✅ | ✅ (with `-q`) | - |
