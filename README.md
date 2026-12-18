@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#four-ways-a-load-test-lies">Four lies</a> ·
   <a href="#your-p99-is-lying-to-you">Honest latency</a> ·
   <a href="#dont-guess-your-capacity-ask">Find the limit</a> ·
   <a href="#cicd">CI/CD</a> ·
@@ -60,6 +61,88 @@ Thirty seconds, 64 connections, and an exit code that is `1` when the p99 goes o
 </p>
 
 <p align="center"><sub>A real run, not a mock-up: a target that takes 200 ms a request, asked for 50 a second on one connection.<br>The server's 201 ms is true. The 1.84 s a user waited is what iyl reports, and what the gate reads.</sub></p>
+
+---
+
+## Four ways a load test lies
+
+Your load tester says it went fine. Here are four runs where it didn't.
+
+Each is a real run: [oha](https://github.com/hatoo/oha) 1.16.0 and iyl 1.1.0, one after the other, against the same server ([`test/support/target_server.iyi`](test/support/target_server.iyi)) on one Windows 11 machine. oha is a good tool, and every number it printed is true. The trouble is what a pipeline does with a number nobody reads: it reads the exit code.
+
+### 1. The server got slow, and the latency stayed fine
+
+A target that takes 200 ms a request, asked for 50 a second on one connection, for 10 s.
+
+| | oha | iyl |
+|---|---|---|
+| p99 | 212.2 ms | **9.77 s** corrected · 205.7 ms service |
+| Rate | 5.0 req/s | requested 50/s · attained 5.0/s (10.0%) · 445 skipped |
+| `--max-p99 500ms` | not a flag: exit 0 | **FAIL**, exit 1 |
+
+Every request really was served in about 200 ms. But the ones that went out late had waited up to 9.6 s for their turn, and 445 never went out at all; only a tool that times from when a request was *due* counts that wait. oha can too, with `--latency-correction` (it reported a p99 of 8.88 s here), but it is off by default and nothing turns the number into an exit code. More in [Your p99 is lying to you](#your-p99-is-lying-to-you).
+
+### 2. Every request failed, and the run looked its fastest
+
+A target that answers `500` to everything, 64 connections, 5 s.
+
+| | oha | iyl |
+|---|---|---|
+| Summary | `Success rate: 100.00%`, 93,604 req/s | `Succeeded 0 (0.00%)`, 528,291 failed |
+| p99 | 6.11 ms | 2.88 ms |
+| `--max-p99 250ms` | not a flag: exit 0 | **FAIL**, exit 1 (`max-fail-rate 100.00 <= 0.00`) |
+
+A `500` is the fastest answer a server can give, so a broken deploy makes every percentile look better. oha's success rate counts the answers that arrived. The `[500] 471486 responses` line is there below it, for a person to notice, and `--stats-success-breakdown` splits the latencies by it; the exit code is 0 either way. iyl fails the run on any failed request unless you allow some with `--max-fail-rate`.
+
+### 3. Every answer was `200`, and every answer was empty
+
+A target that answers `200` with no body, 16 connections, 5 s.
+
+| | oha | iyl |
+|---|---|---|
+| Summary | `Success rate: 100.00%`, `[200] 356334 responses` | 313,571 answers judged, 313,571 broke `.status == ok`: *the body is not JSON* |
+| `--assert-json '.status == ok'` | not a flag: exit 0 | **FAIL**, exit 1 |
+
+A status code says the server answered, not that it answered right. iyl knows what right looks like once you tell it, in one flag. The check runs after the clock stops, so it is never part of a latency.
+
+### 4. You asked for 1,000 a second and tested 80
+
+A target that takes 100 ms a request, asked for 1,000 a second on 8 connections (at most 80 a second), for 5 s.
+
+| | oha | iyl |
+|---|---|---|
+| Rate | 79.7 req/s | requested 1,000/s · attained 79.2/s (7.9%) · 4,520 skipped |
+| p99 | 112.9 ms | **5.49 s** corrected · 104.5 ms service |
+| `--fail-on-rate-miss` | not a flag: exit 0 | **FAIL**, exit 1 (`attainment_percent 7.92 >= 99.00`) |
+
+oha's 79.7 req/s is the truth; it just isn't held against the 1,000 you asked for. A load test that did not send the load proves nothing about that load, so iyl says what it skipped, every run, and `--fail-on-rate-miss` makes it a gate.
+
+<details>
+<summary>Run them yourself</summary>
+
+```bash
+iyi run test/support/target_server.iyi -- 3000 &
+
+# 1. A slow server
+oha -q 50 -c 1 -z 10s --no-tui http://127.0.0.1:3000/slow/200
+iyl http://127.0.0.1:3000/slow/200 -q 50 -c 1 -d 10s --max-p99 500ms
+
+# 2. Fast failures
+oha -c 64 -z 5s --no-tui http://127.0.0.1:3000/status/500
+iyl http://127.0.0.1:3000/status/500 -c 64 -d 5s --max-p99 250ms
+
+# 3. A 200 with nothing in it
+oha -c 16 -z 5s --no-tui http://127.0.0.1:3000/bytes/0
+iyl http://127.0.0.1:3000/bytes/0 -c 16 -d 5s --assert-json '.status == ok'
+
+# 4. A rate that was never reached
+oha -q 1000 -c 8 -z 5s --no-tui http://127.0.0.1:3000/slow/100
+iyl http://127.0.0.1:3000/slow/100 -q 1000 -c 8 -d 5s --fail-on-rate-miss
+```
+
+Your numbers will differ; the exit codes will not.
+
+</details>
 
 ---
 
