@@ -342,8 +342,9 @@ pub def usage : String
   It runs paced trials of -d (default 10s) at one rate after another: doubling from
   --from while the gates hold, halving if the first rate does not, then closing in on
   the rate between the last that held and the first that did not. A trial holds when
-  every gate holds (corrected latency, --max-p99 and the rest, assertions) and the
-  rate asked for was attained. Every option of a run is understood, and the config
+  every gate holds (corrected latency, --max-p99 and the rest, assertions, and no
+  failed requests unless --max-fail-rate allows some) and the rate asked for was
+  attained. Every option of a run is understood, and the config
   file; the rate is the one thing it chooses.
 
         --from RATE             the first rate to try, requests a second (default 100)

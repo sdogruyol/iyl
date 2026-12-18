@@ -44,7 +44,7 @@ inputs:
     description: Fail the step when the p99 latency is over this (milliseconds, or a time with its unit, e.g. 250ms).
     required: false
   max-fail-rate:
-    description: Fail the step when more than this percent of requests fail.
+    description: Fail the step when more than this percent of requests fail (default 0, any failure; 100 turns the check off).
     required: false
   min-rps:
     description: Fail the step when throughput is under this.

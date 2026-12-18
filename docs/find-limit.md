@@ -29,7 +29,9 @@ LIMIT  holds 100/s; 105/s does not
 (That target does 10 ms of work a request on one thread: its limit is 100 a second.)
 
 Each trial is a paced run at one rate, judged like any run: by the gates, by the
-assertions, and by the rate itself. A trial that fell short of the rate it was
+assertions, by its failures (none, unless `--max-fail-rate` allows some: a
+service that answers fast `503`s under load has not held that load), and by
+the rate itself. A trial that fell short of the rate it was
 asked for (`fail-on-rate-miss`, always on here) did not hold it, whatever its
 latencies say: a service that queues instead of failing would otherwise pass
 every rate. Latency is the corrected one (see [honest latency](honest-latency.md)),

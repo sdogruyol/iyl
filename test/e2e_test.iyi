@@ -10,7 +10,7 @@ import std/text
 import iyl/cli::{parse_args}
 import iyl/plan::{Plan}
 import iyl/engine::{run, Outcome}
-import iyl/verdict::{judge, Verdict}
+import iyl/verdict::{judge, Verdict, GateResult}
 import iyl/report::{to_json, to_text, to_csv, to_markdown, gate_text}
 import iyl/ci::{to_junit, to_annotations}
 import iyl/limit::{prepare, drive, run_trial, Prepared}
@@ -137,6 +137,29 @@ group do |g|
       _, ok_outcome, ok_verdict = load(["#{base}/status/503", "-n", "5", "--success-status", "200-299,503"])
       assert_eq 5_i64, ok_outcome.tally.ok
       assert_eq 0, ok_verdict.exit_code
+    end
+
+    test "an answer that is fast and failed breaches the run, though every latency gate holds" do
+      _, outcome, verdict = load(["#{base}/status/500", "-n", "20", "-c", "2", "--max-p99", "5s", "--min-rps", "1"])
+      assert_eq 20_i64, outcome.tally.failed
+      assert_eq 1, verdict.exit_code
+      assert_eq ["max-fail-rate"], verdict.breached.map(&.name)
+      assert_eq 100.0, verdict.breached.first.actual
+      _, _, off = load(["#{base}/status/500", "-n", "5", "--max-p99", "5s", "--max-fail-rate", "100"])
+      assert_eq 0, off.exit_code
+      assert off.gates.none? { |g| g.name == "max-fail-rate" && g.limit == 0.0 }
+      _, _, any = load(["#{base}/status/500", "-n", "5", "--fail-on-error"])
+      assert_eq ["fail-on-error"], any.gates.map(&.name)
+      _, _, clean = load(["#{base}/ok", "-n", "5"])
+      assert_eq 0, clean.exit_code
+      assert_eq ["max-fail-rate"], clean.gates.map(&.name)
+    end
+
+    test "the default failure gate leaves broken assertions to their own tolerance" do
+      _, outcome, verdict = load(["#{base}/json", "-n", "10", "-c", "1", "--assert-json", ".n > 5", "--max-assertion-fail-rate", "100"])
+      assert_eq 10_i64, outcome.tally.failed
+      assert_eq 0, verdict.exit_code
+      assert_eq 0.0, verdict.gates.find { |g| g.name == "max-fail-rate" }.as(GateResult).actual
     end
 
     test "without keep-alive every request pays for its connection" do
@@ -320,7 +343,8 @@ group do |g|
       assert outcome.tally.stage_tallies[2].corrected.maximum < 100.0
       assert_eq 1, verdict.exit_code
       assert_eq ["stage 1"], verdict.breached.map(&.scope)
-      assert_eq ["stage 1", "stage 3", "stage 3"], verdict.gates.map(&.scope)
+      # The last is the default failure gate, held since no gate tolerates failures.
+      assert_eq ["stage 1", "stage 3", "stage 3", "global"], verdict.gates.map(&.scope)
       # 30 requests due in the 600 ms of stage 3: 50 a second, not the run's 30 over 1.5 s.
       assert_in_delta 50.0, verdict.gates[2].actual, 5.0
     end
@@ -369,6 +393,15 @@ group do |g|
       worst = result.trials.reject(&.passed).first
       assert worst.breached.any? { |b| b.starts_with?("fail-on-rate-miss:") }
       assert_eq 0.0, worst.failure_percent
+    end
+
+    test "find-limit holds no rate at which every answer fails, however fast" do
+      prepared = prepare(["#{base}/status/503", "-d", "300ms", "-c", "4", "--max-p99", "5s", "--from", "20", "--max-trials", "3"],
+        nil, false, false, true) { "" }.as(Prepared)
+      result = drive(prepared.options) { |rate| run_trial(prepared.plan_for(rate), rate) }
+      assert_eq "none", result.status
+      assert_eq 1, result.exit_code
+      assert result.trials.all? { |t| t.breached.any? { |b| b.starts_with?("max-fail-rate:") } }
     end
 
     test "a request past its deadline is a request_timeout" do
@@ -428,7 +461,7 @@ group do |g|
       _, later, judged = load(["#{base}/ok", "-n", "40", "-c", "2", "--baseline", path, "--max-regression", "100000"])
       File.delete(path)
       assert judged.deltas.size >= 5
-      assert judged.gates.all? { |g| g.scope == "baseline" }
+      assert_eq ["global", "baseline", "baseline", "baseline"], judged.gates.map(&.scope)
       assert_eq 0, judged.exit_code
       assert to_text(plan, later, judged).includes?("Against baseline")
       assert to_markdown(plan, later, judged).includes?("| Against baseline |")

@@ -11,7 +11,7 @@ its unit (`1.5s`).
 | `--max-avg MS` | the average is above MS |
 | `--max-latency MS` | the slowest request took longer |
 | `--min-rps N` | throughput is below N requests a second |
-| `--max-fail-rate PCT` | more than PCT percent of requests failed (HTTP or transport) |
+| `--max-fail-rate PCT` | more than PCT percent of requests failed (HTTP or transport); default 0, see below |
 | `--fail-on-error` | any request failed |
 | `--fail-on-transport-error` | any request got no HTTP answer |
 | `--fail-on-rate-miss` | the run attained less than 99% of `--rate` |
@@ -19,6 +19,15 @@ its unit (`1.5s`).
 | `--url-threshold 'PATTERN METRIC VALUE'` | METRIC, over the URLs containing PATTERN, breaches VALUE |
 | `--stage-threshold 'N METRIC VALUE'` | METRIC, over the requests due in stage N (from 1) of [`--stages`](stages.md), breaches VALUE |
 | `--baseline PATH` | p50, p99 or throughput regressed more than `--max-regression` percent (default 10) against an earlier JSON report |
+
+A failed request breaches the run even when no gate names failures: without
+that, an answer that is fast and wrong would pass every latency gate, and a
+target answering nothing but `503`s would look its fastest. The default is a
+`max-fail-rate` gate of 0, reported like any other. It reads the failures
+other than broken [assertions](#assertions), which `--max-assertion-fail-rate`
+holds. Any `max-fail-rate` of its own (global, `--url-threshold` or
+`--stage-threshold`) or `--fail-on-error` replaces it; `--max-fail-rate 100`
+turns it off, and `--success-status` says which statuses count as a success.
 
 A `--url-threshold` whose pattern matches none of the URLs under load is a
 usage error, so a renamed endpoint fails the build instead of quietly losing

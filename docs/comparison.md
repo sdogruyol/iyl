@@ -14,6 +14,7 @@ tool's own flags or documentation is marked `-`. Corrections are welcome.
 | **Gates read the corrected latency** | ✅ | - | - |
 | **Schedule accounting** (requested, attained, skipped) | ✅ | - | - |
 | **CI gates → exit code** | ✅ | - | - |
+| **Failed requests fail the run** by default (a fast `500` is not a pass) | ✅ | - | - |
 | **Per-endpoint gates** | ✅ | - | - |
 | **Per-stage gates** | ✅ | - | - |
 | **Exit code taxonomy** (slow / bad usage / unreachable / signal) | ✅ | - | - |
